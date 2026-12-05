@@ -144,19 +144,43 @@ def flat_response():
     ]}}
 
 
+def flat_request_router(client):
+    """Return a side_effect for client._request that mimics the flat path:
+    flat item groups + v2 dataItems return flat_response(), the batched
+    menuItems call returns a list with all FLAT_MENU_ITEM_IDS, consumption
+    returns a minimal sequence list."""
+    from custom_components.elco_remocon.api import FLAT_MENU_ITEM_IDS
+
+    def router(method, path, **kwargs):
+        if "menuItems=" in path and "," in path.split("menuItems=")[1]:
+            return [{"id": m, "value": 1, "unit": ""} for m in FLAT_MENU_ITEM_IDS]
+        if "consSequencesApi8" in path:
+            return [{"k": 1, "p": 1, "v": [0.0] * 24}]
+        return flat_response()
+
+    return router
+
+
 def test_http_200_flat_response_is_detected_and_mapped():
     client = make_client()
-    with patch.object(
-        client,
-        "_request",
-        side_effect=[flat_response(), flat_response(), flat_response()],
-    ) as request:
+    with patch.object(client, "_request", side_effect=flat_request_router(client)) as request:
         data = client.get_data()
 
-    assert request.call_count == 3
-    assert request.call_args.args[1].startswith("/R2/PlantHome/GetData/")
-    assert "?umsys=si" not in request.call_args.args[1]
-    assert request.call_args.kwargs["json"]["features"]["hpSys"] is True
+    # probe + 2 flat calls + 1 v2 dataItems + 1 batched menuItems + 1 consumption = 6
+    assert request.call_count == 6
+    # The LAST call is now a diagnostic GET (menuItem/consumption), so assert on
+    # the first flat item-group call instead of call_args (which is the last).
+    assert request.call_args_list[1].args[1].startswith("/R2/PlantHome/GetData/")
+    assert "?umsys=si" not in request.call_args_list[1].args[1]
+    assert request.call_args_list[1].kwargs["json"]["features"]["hpSys"] is True
+    # Diagnostic calls (v2 dataItems, batched menuItems GET, consumption GET) follow the flat calls.
+    from custom_components.elco_remocon.api import FLAT_MENU_ITEM_IDS
+    all_paths = [c.args[1] for c in request.call_args_list]
+    menu_paths = [p_ for p_ in all_paths if p_.startswith("/api/v2/menuItems/GW123")]
+    expected_batch = "/api/v2/menuItems/GW123?menuItems=" + ",".join(map(str, FLAT_MENU_ITEM_IDS))
+    assert menu_paths == [expected_batch]  # one batched request with all verified IDs
+    assert any(p_.startswith("/api/v2/remote/dataItems/GW123") for p_ in all_paths)
+    assert any(p_.startswith("/api/v2/remote/reports/GW123/consSequencesApi8") for p_ in all_paths)
     assert data.comfort_temp == 21.5
     assert data.reduced_temp == 18
     assert data.room_temp == 20.25
@@ -170,19 +194,31 @@ def test_http_200_flat_response_is_detected_and_mapped():
 
 def test_flat_protocol_is_cached_for_followup_polls():
     client = make_client()
-    with patch.object(client, "_request", side_effect=[
-        RemoconConnectionError("legacy 500"), RemoconConnectionError("BSB 500"),
-        RemoconConnectionError("browser BSB 500"),
-        flat_response(), flat_response(), flat_response(), flat_response(),
-    ]) as request:
+    def router(method, path, **kwargs):
+        if path.startswith("/R2/PlantHome/GetData/GW123?umsys=si") or path.startswith("/R2/PlantHomeBsb"):
+            raise RemoconConnectionError("probe fails")
+        return flat_request_router(client)(method, path, **kwargs)
+
+    with patch.object(client, "_request", side_effect=router) as request:
         client.get_data()
         client.get_data()
 
-    assert request.call_count == 7
+    # first poll: 3 probes + 2 flat + 1 v2 + 1 batched menu + 1 cons = 8
+    # second poll: 2 flat + 1 v2 + 1 batched menu (consumption rate-limited) = 4  -> total 12
+    assert request.call_count == 12
     assert request.call_args_list[3].args[1] == "/R2/PlantHome/GetData/GW123"
     assert request.call_args_list[4].args[1] == "/R2/PlantHome/GetData/GW123"
-    assert request.call_args_list[5].kwargs["json"]["filter"]["notEssentials"] is False
-    assert request.call_args_list[6].kwargs["json"]["filter"]["notEssentials"] is True
+    assert request.call_args_list[3].kwargs["json"]["filter"]["notEssentials"] is False
+    assert request.call_args_list[4].kwargs["json"]["filter"]["notEssentials"] is True
+    assert request.call_args_list[5].args[1].startswith("/api/v2/remote/dataItems/GW123")
+    assert request.call_args_list[6].args[1].startswith("/api/v2/menuItems/GW123?menuItems=")
+    assert request.call_args_list[7].args[1].startswith("/api/v2/remote/reports/GW123/consSequencesApi8")
+    # second poll
+    assert request.call_args_list[8].args[1] == "/R2/PlantHome/GetData/GW123"
+    assert request.call_args_list[9].args[1] == "/R2/PlantHome/GetData/GW123"
+    assert request.call_args_list[11].args[1].startswith("/api/v2/menuItems/GW123?menuItems=")
+    # metering is rate-limited: the second poll within METERING_POLL_INTERVAL
+    # skips the consumption fetch, so 18 calls total (11 + 7).
 
 
 def test_http_500_legacy_families_use_flat_fallback():
@@ -191,11 +227,11 @@ def test_http_500_legacy_families_use_flat_fallback():
     with patch.object(
         client,
         "_request",
-        side_effect=[legacy_error, legacy_error, legacy_error, flat_response(), flat_response()],
+        side_effect=[legacy_error, legacy_error, legacy_error] + [flat_response()] * 5,
     ) as request:
         data = client.get_data()
 
-    assert request.call_count == 5
+    assert request.call_count == 10
     fallback_path = request.call_args_list[3].args[1]
     assert fallback_path == "/R2/PlantHome/GetData/GW123"
     payload = request.call_args_list[3].kwargs["json"]
@@ -210,7 +246,7 @@ def test_flat_response_disables_unverified_writes():
         with pytest.raises(RemoconDataError, match="Control is disabled"):
             client.set_zone_temperatures(comfort=22)
 
-    # Only the read request was made; no control request escaped.
+    # Only read requests were made; no control request escaped.
     assert request.call_count == 3
 
 
@@ -266,10 +302,10 @@ def test_flat_status_group_is_optional_and_supplies_heat_pump_state():
         {"id": "ZoneHeatRequest", "value": 1},
         {"id": "PlantMode", "value": 1},
     ]}}
-    with patch.object(client, "_request", side_effect=[essential, status]) as request:
+    with patch.object(client, "_request", side_effect=[essential, status] + [essential] * 3) as request:
         data = client.get_data()
 
-    assert request.call_count == 2
+    assert request.call_count == 7
     assert request.call_args_list[1].kwargs["json"]["filter"] == {
         "dhw": False,
         "notEssentials": True,
@@ -470,11 +506,10 @@ def test_invalid_browser_response_is_not_cached_and_reaches_flat(response):
         RemoconConnectionError("BSB SI unavailable"),
         response,
         flat_response(),
-        flat_response(),
-    ]) as request:
+    ] + [flat_response()] * 5) as request:
         data = client.get_data()
 
-    assert request.call_count == 5
+    assert request.call_count == 11
     assert request.call_args_list[2].args[1] == "/R2/PlantHomeBsb/GetData/GW123"
     assert request.call_args_list[3].args[1] == "/R2/PlantHome/GetData/GW123"
     assert data.comfort_temp == 21.5
@@ -489,11 +524,11 @@ def test_flat_response_from_cached_variant_goes_directly_to_flat(variant):
     with patch.object(client, "_request", return_value=flat_response()) as request:
         client.get_data()
 
-    assert request.call_count == 3
-    assert [entry.args[1] for entry in request.call_args_list[1:]] == [
+    assert request.call_count == 18
+    assert [entry.args[1] for entry in request.call_args_list[1:3]] == [
         "/R2/PlantHome/GetData/GW123", "/R2/PlantHome/GetData/GW123",
     ]
-    assert all("features" in entry.kwargs["json"] for entry in request.call_args_list[1:])
+    assert all("features" in entry.kwargs["json"] for entry in request.call_args_list[1:3])
     assert client._planthome_variant is None
     assert client.is_flat_api is True
 
@@ -564,12 +599,12 @@ def test_other_cached_browser_connection_errors_allow_fallback_without_duplicate
         http_response(500),
         http_response(payload=flat_response()),
         http_response(payload=flat_response()),
-    ]
+    ] + [http_response(payload=flat_response())] * 6
     client._session = session
 
     data = client.get_data()
 
-    assert [entry.args[1] for entry in session.request.call_args_list] == [
+    assert [entry.args[1] for entry in session.request.call_args_list[:5]] == [
         f"{BASE_URL}/R2/PlantHomeBsb/GetData/GW123",
         f"{BASE_URL}/R2/PlantHome/GetData/GW123?umsys=si",
         f"{BASE_URL}/R2/PlantHomeBsb/GetData/GW123?umsys=si",
@@ -659,13 +694,13 @@ def test_unrecognized_browser_temporary_failure_still_uses_flat_fallback(failure
         ),
         http_response(payload=flat_response()),
         http_response(payload=flat_response()),
-    ]
+    ] + [http_response(payload=flat_response())] * 6
     client._session = session
 
     data = client.get_data()
 
-    assert session.request.call_count == 5
-    assert [entry.args[1] for entry in session.request.call_args_list] == [
+    assert session.request.call_count == 13
+    assert [entry.args[1] for entry in session.request.call_args_list[:5]] == [
         f"{BASE_URL}/R2/PlantHome/GetData/GW123?umsys=si",
         f"{BASE_URL}/R2/PlantHomeBsb/GetData/GW123?umsys=si",
         f"{BASE_URL}/R2/PlantHomeBsb/GetData/GW123",
@@ -1693,3 +1728,431 @@ def test_dhw_unavailable_when_mode_item_is_missing(flat_api):
 
     assert data.dhw_available is False
     assert data.dhw_enabled is False
+
+
+# ----------------------------------------------------------------------
+# Weekly time programs (R2 PlantTimeProg) — read + write + validation
+# ----------------------------------------------------------------------
+
+DHW_PROG_DATA = {
+    "timeProg": {
+        "progId": 7,
+        "weeklyPlan": {
+            "allowedTemp": [0, 1],
+            "maxSwitches": 6,
+            "plans": [
+                {"days": [
+                    {"day": d, "slices": [
+                        {"from": 0, "temp": 0},
+                        {"from": 0, "temp": 1},
+                        {"from": 390, "temp": 0},
+                    ]}
+                    for d in range(7)
+                ]},
+            ],
+        },
+    }
+}
+
+
+def _timeprog_response(data=None):
+    return {"ok": True, "data": data if data is not None else DHW_PROG_DATA}
+
+
+def _flat_client():
+    client = make_client()
+    client._flat_api = True
+    return client
+
+
+def test_get_time_prog_posts_to_planttimeprog_getdata():
+    client = _flat_client()
+    with patch.object(client, "_request", return_value=_timeprog_response()) as mock_request:
+        data = client.get_time_prog(7)
+    assert data == DHW_PROG_DATA
+    path = mock_request.call_args[0][1]
+    assert path == "/R2/PlantTimeProg/GetData/GW123?umsys=si"
+    payload = mock_request.call_args[1]["json"]
+    assert payload["progId"] == 7
+    assert payload["filters"]["timeProg"] is True
+
+
+def test_get_time_prog_requires_flat_api():
+    client = make_client()
+    with pytest.raises(RemoconDataError):
+        client.get_time_prog(7)
+
+
+def test_get_time_prog_returns_none_without_real_plan():
+    client = _flat_client()
+    empty = {"ok": True, "data": {"timeProg": {"weeklyPlan": {"plans": []}}}}
+    with patch.object(client, "_request", return_value=empty):
+        assert client.get_time_prog(0) is None
+    with patch.object(client, "_request", return_value={"ok": False}):
+        assert client.get_time_prog(7) is None
+
+
+def test_get_time_progs_rejects_placeholder_buffer_plans():
+    client = _flat_client()
+    placeholder = {"ok": True, "data": {"timeProg": {"weeklyPlan": {
+        "allowedTemp": [0, 1], "maxSwitches": 6,
+        "plans": [{"days": [{"day": d, "slices": [{"from": 0, "temp": 0}]}
+                             for d in range(7)]}],
+    }}}}
+    real = _timeprog_response()
+
+    def fake_request(method, path, **kwargs):
+        prog_id = kwargs["json"]["progId"]
+        if prog_id in (4, 5, 6):
+            return placeholder
+        return real
+
+    with patch.object(client, "_request", side_effect=fake_request):
+        progs = client.get_time_progs()
+    assert 7 in progs and 1 in progs
+    assert 4 not in progs and 5 not in progs and 6 not in progs
+
+
+def test_get_time_progs_carries_over_last_good_read():
+    client = _flat_client()
+    with patch.object(client, "_request", return_value=_timeprog_response()):
+        client.get_time_progs()
+    assert 7 in client._last_time_progs
+
+    def failing(method, path, **kwargs):
+        if "PlantTimeProg" in path:
+            raise RemoconConnectionError("boom")
+        return GOOD_RESPONSE
+
+    with patch.object(client, "_request", side_effect=failing):
+        progs = client.get_time_progs()
+    assert 7 in progs  # carried over
+
+
+def test_set_time_prog_week_posts_full_weekly_plan_and_verifies():
+    client = _flat_client()
+    calls = []
+    new_plan = {
+        "timeProg": {"progId": 7, "weeklyPlan": {
+            "allowedTemp": [0, 1], "maxSwitches": 6,
+            "plans": [{"days": [{"day": d, "slices": [
+                {"from": 0, "temp": 0},
+                {"from": 360, "temp": 1},
+                {"from": 1020, "temp": 0},
+            ]} for d in range(7)]}],
+        }},
+    }
+    state = {"written": False}
+
+    def fake_request(method, path, **kwargs):
+        calls.append((path, kwargs.get("json")))
+        if "SetTimeProg" in path:
+            state["written"] = True
+            return {"ok": True}
+        if "GetData" in path:
+            return _timeprog_response() if not state["written"] else {"ok": True, "data": new_plan}
+        return GOOD_RESPONSE
+
+    with patch.object(client, "_request", side_effect=fake_request):
+        client.set_time_prog_week(7, [("06:00", "17:00")])
+
+    set_calls = [c for c in calls if "SetTimeProg" in c[0]]
+    assert len(set_calls) == 1
+    payload = set_calls[0][1]
+    assert payload["timeProg"]["progId"] == 7
+    plans = payload["timeProg"]["weeklyPlan"]["plans"]
+    days = plans[0]["days"]
+    assert len(days) == 7
+    slices = days[0]["slices"]
+    assert slices == [
+        {"from": 0, "temp": 0},
+        {"from": 360, "temp": 1},
+        {"from": 1020, "temp": 0},
+    ]
+
+
+def test_set_time_prog_week_rejects_non_writable_prog():
+    client = _flat_client()
+    with patch.object(client, "_request", side_effect=AssertionError("no HTTP expected")):
+        with pytest.raises(RemoconDataError):
+            client.set_time_prog_week(4, [("06:00", "08:00")])
+
+
+def test_set_time_prog_week_rejects_invalid_blocks_without_posting():
+    client = _flat_client()
+    with patch.object(client, "_request", side_effect=AssertionError("no HTTP expected")):
+        with pytest.raises(RemoconDataError):
+            client.set_time_prog_week(7, [])  # empty
+        with pytest.raises(RemoconDataError):
+            client.set_time_prog_week(7, [("08:00", "06:00")])  # start >= end
+        with pytest.raises(RemoconDataError):
+            client.set_time_prog_week(7, [("06:00", "08:00"), ("07:00", "09:00")])  # overlap
+        with pytest.raises(RemoconDataError):
+            client.set_time_prog_week(7, [("01:00", "02:00")] * 4)  # too many blocks
+        with pytest.raises(ValueError):
+            client.set_time_prog_week(7, [("25:00", "26:00")])  # bad HH:MM
+
+
+def test_set_time_prog_week_raises_when_readback_not_confirmed():
+    client = _flat_client()
+
+    def fake_request(method, path, **kwargs):
+        if "SetTimeProg" in path:
+            return {"ok": True}
+        if "GetData" in path:
+            return _timeprog_response()  # unchanged plan -> never confirms
+        return GOOD_RESPONSE
+
+    with patch.object(client, "_request", side_effect=fake_request), patch(
+        "custom_components.elco_remocon.api.time.sleep"
+    ):
+        with pytest.raises(RemoconDataError, match="could not be confirmed"):
+            client.set_time_prog_week(7, [("06:00", "17:00")])
+
+
+def test_set_time_prog_slice_regroups_days_by_identical_slices():
+    client = _flat_client()
+    calls = []
+
+    def fake_request(method, path, **kwargs):
+        calls.append((path, kwargs.get("json")))
+        if "SetTimeProg" in path:
+            return {"ok": True}
+        if "GetData" in path:
+            return _timeprog_response()
+        return GOOD_RESPONSE
+
+    with patch.object(client, "_request", side_effect=fake_request), patch(
+        "custom_components.elco_remocon.api.time.sleep"
+    ):
+        try:
+            client.set_time_prog_slice(7, 2, "06:00", "08:00")
+        except RemoconDataError:
+            pass  # read-back returns the old plan; payload shape is what we assert
+
+    set_calls = [c for c in calls if "SetTimeProg" in c[0]]
+    assert len(set_calls) == 1
+    plans = set_calls[0][1]["timeProg"]["weeklyPlan"]["plans"]
+    all_days = [d for p in plans for d in p["days"]]
+    assert len(all_days) == 7
+    day2 = next(d for d in all_days if d["day"] == 2)
+    assert day2["slices"] == [
+        {"from": 0, "temp": 0},
+        {"from": 360, "temp": 1},
+        {"from": 480, "temp": 0},
+    ]
+
+
+def test_set_time_prog_slice_rejects_bad_day_and_times():
+    client = _flat_client()
+    with patch.object(client, "_request", side_effect=AssertionError("no HTTP expected")):
+        with pytest.raises(RemoconDataError):
+            client.set_time_prog_slice(7, 7, "06:00", "08:00")
+        with pytest.raises(RemoconDataError):
+            client.set_time_prog_slice(7, 1, "08:00", "06:00")
+        with pytest.raises(RemoconDataError):
+            client.set_time_prog_slice(9, 1, "06:00", "08:00")  # not writable
+
+
+def test_get_data_does_not_fetch_time_progs_main_poll_stays_cheap():
+    """Schedules are polled by the coordinator on a slow cadence, not in get_data."""
+    client = _flat_client()
+    flat_response = {"ok": True, "data": {"items": [
+        {"id": "ZoneComfortTemp", "value": 21},
+        {"id": "DhwMode", "value": 1},
+    ]}}
+
+    def fake_request(method, path, **kwargs):
+        assert "PlantTimeProg" not in path, "get_data must not fetch schedules"
+        return flat_response
+
+    with patch.object(client, "_request", side_effect=fake_request):
+        data = client.get_data()
+    assert data.time_progs == {}
+
+
+def test_set_time_prog_week_rejects_incomplete_readback():
+    """A read-back missing some of the 7 days must not count as confirmed."""
+    client = _flat_client()
+    partial_plan = {
+        "timeProg": {"progId": 7, "weeklyPlan": {
+            "allowedTemp": [0, 1], "maxSwitches": 6,
+            "plans": [{"days": [{"day": d, "slices": [
+                {"from": 0, "temp": 0},
+                {"from": 360, "temp": 1},
+                {"from": 1020, "temp": 0},
+            ]} for d in range(5)]}],  # only 5 of 7 days
+        }},
+    }
+
+    def fake_request(method, path, **kwargs):
+        if "SetTimeProg" in path:
+            return {"ok": True}
+        if "GetData" in path:
+            return {"ok": True, "data": partial_plan}
+        return GOOD_RESPONSE
+
+    with patch.object(client, "_request", side_effect=fake_request), patch(
+        "custom_components.elco_remocon.api.time.sleep"
+    ):
+        with pytest.raises(RemoconDataError, match="could not be confirmed"):
+            client.set_time_prog_week(7, [("06:00", "17:00")])
+
+
+def test_get_time_progs_tolerates_non_dict_plan_entries():
+    """Live gateway quirk: plans/days/slices entries can be plain ints."""
+    client = _flat_client()
+    day_slices = [0, {"from": 0, "temp": 0}, {"from": 360, "temp": 1}, {"from": 1020, "temp": 0}]
+    mixed = {"ok": True, "data": {"timeProg": {"weeklyPlan": {
+        "allowedTemp": [0, 1], "maxSwitches": 6,
+        "plans": [
+            42,  # non-dict plan entry
+            {"days": [7] + [{"day": d, "slices": day_slices} for d in range(7)]},
+        ],
+    }}}}
+    placeholder = {"ok": True, "data": {"timeProg": {"weeklyPlan": {
+        "allowedTemp": [0, 1], "maxSwitches": 6,
+        "plans": [{"days": [{"day": d, "slices": [{"from": 0, "temp": 0}]}
+                             for d in range(7)]}],
+    }}}}
+
+    def fake_request(method, path, **kwargs):
+        prog_id = kwargs["json"]["progId"]
+        if prog_id in (4, 5, 6):
+            return placeholder
+        return mixed
+
+    with patch.object(client, "_request", side_effect=fake_request):
+        progs = client.get_time_progs()
+    assert 7 in progs
+    assert 4 not in progs and 5 not in progs and 6 not in progs
+
+
+# ----------------------------------------------------------------------
+# Regression: gateway plan missing some weekdays must not crash the write
+# ----------------------------------------------------------------------
+
+def test_set_time_prog_slice_fills_missing_days():
+    """Live gateway returned plans without an entry for every weekday;
+    regrouping must default missing days to all-reduced instead of KeyError."""
+    client = make_client()
+    weekly = {
+        "allowedTemp": [0, 1],
+        "maxSwitches": 6,
+        "plans": [
+            # only Monday present — days 0,2..6 missing
+            {"days": [{"day": 1, "slices": [
+                {"from": 0, "temp": 0}, {"from": 360, "temp": 1}, {"from": 1020, "temp": 0},
+            ]}]},
+        ],
+    }
+    prog = {"timeProg": {"weeklyPlan": weekly}}
+    posted = {}
+
+    def fake_get(prog_id):
+        # After the POST, the gateway read-back returns the new plan:
+        # all days with the written block for day 3, all-reduced elsewhere.
+        written = posted.get("json")
+        if written is not None:
+            return {"timeProg": written["timeProg"]}
+        return prog
+
+    def fake_post(method, url, **kwargs):
+        posted["url"] = url
+        posted["json"] = kwargs.get("json")
+        return {"ok": True}
+
+    client.get_time_prog = fake_get
+    client._request = fake_post
+    client.set_time_prog_slice(7, 3, "06:45", "22:00")
+    plans = posted["json"]["timeProg"]["weeklyPlan"]["plans"]
+    all_days = {d["day"] for p in plans for d in p["days"]}
+    assert all_days == set(range(7))  # all 7 days present after regroup
+
+
+
+def test_iter_plan_days_handles_flat_plan_level_shape():
+    from custom_components.elco_remocon.api import iter_plan_days
+    plan = {"days": [1, 0], "slices": [{"from": 0, "temp": 0}]}
+    assert dict(iter_plan_days(plan)) == {1: [{"from": 0, "temp": 0}], 0: [{"from": 0, "temp": 0}]}
+
+
+def test_iter_plan_days_handles_per_day_dict_shape():
+    from custom_components.elco_remocon.api import iter_plan_days
+    plan = {"days": [{"day": 3, "slices": [{"from": 60, "temp": 1}]}]}
+    assert list(iter_plan_days(plan)) == [(3, [{"from": 60, "temp": 1}])]
+
+
+def test_set_time_prog_slice_maxswitches_zero_is_allowed():
+    # Live gateway reports maxSwitches: 0 but accepts writes.
+    client = _flat_client()
+    posted = {}
+    with patch.object(client, "_request") as mock_request:
+        def router(method, path, **kwargs):
+            if "SetTimeProg" in path:
+                posted["json"] = kwargs["json"]
+                return {"ok": True}
+            return _timeprog_response({
+                "timeProg": {"progId": 7, "weeklyPlan": {
+                    "allowedTemp": [0, 1], "maxSwitches": 0,
+                    "plans": [{"days": [1, 2, 3, 4, 5, 6, 0],
+                               "slices": [{"from": 0, "temp": 0}, {"from": 405, "temp": 1}, {"from": 1320, "temp": 0}]}]},
+                }})
+        mock_request.side_effect = router
+        client.set_time_prog_slice(7, 1, "06:45", "22:00")
+    assert posted["json"]["timeProg"]["progId"] == 7
+
+
+def test_set_time_prog_slice_preserves_flat_plan_shape():
+    # Live gateway shape: days as ints, slices at plan level. The write must
+    # POST the same shape or the gateway silently drops the change.
+    client = _flat_client()
+    posted = {}
+    flat_prog = {
+        "timeProg": {"progId": 7, "weeklyPlan": {
+            "allowedTemp": [0, 1], "maxSwitches": 0,
+            "plans": [{"days": [1, 2, 3, 4, 5, 6, 0],
+                       "slices": [{"from": 0, "temp": 0}]}]},
+        }
+    }
+    with patch.object(client, "_request") as mock_request:
+        def router(method, path, **kwargs):
+            if "SetTimeProg" in path:
+                posted["json"] = kwargs["json"]
+                posted["timeProg"] = kwargs["json"]["timeProg"]
+                return {"ok": True, "data": {"timeProg": posted["timeProg"]}}
+            if posted.get("timeProg") is not None:
+                return {"ok": True, "data": {"timeProg": posted["timeProg"]}}
+            return _timeprog_response(flat_prog)
+        mock_request.side_effect = router
+        client.set_time_prog_slice(7, 1, "06:45", "22:00")
+    plans = posted["json"]["timeProg"]["weeklyPlan"]["plans"]
+    flat_days = [d for p in plans for d in p["days"]]
+    assert all(not isinstance(d, dict) for d in flat_days)
+    assert 1 in flat_days and len(plans) >= 1
+
+
+def test_set_time_prog_week_preserves_flat_plan_shape():
+    client = _flat_client()
+    posted = {}
+    flat_prog = {
+        "timeProg": {"progId": 7, "weeklyPlan": {
+            "allowedTemp": [0, 1], "maxSwitches": 0,
+            "plans": [{"days": [1, 2, 3, 4, 5, 6, 0],
+                       "slices": [{"from": 0, "temp": 0}]}]},
+        }
+    }
+    with patch.object(client, "_request") as mock_request:
+        def router(method, path, **kwargs):
+            if "SetTimeProg" in path:
+                posted["json"] = kwargs["json"]
+                posted["timeProg"] = kwargs["json"]["timeProg"]
+                return {"ok": True, "data": {"timeProg": posted["timeProg"]}}
+            if posted.get("timeProg") is not None:
+                return {"ok": True, "data": {"timeProg": posted["timeProg"]}}
+            return _timeprog_response(flat_prog)
+        mock_request.side_effect = router
+        client.set_time_prog_week(7, [("06:45", "22:00")])
+    plans = posted["json"]["timeProg"]["weeklyPlan"]["plans"]
+    assert all(not isinstance(d, dict) for d in plans[0]["days"])
+    assert plans[0]["days"] == list(range(7))

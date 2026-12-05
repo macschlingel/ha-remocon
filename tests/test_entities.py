@@ -75,7 +75,10 @@ def platforms():
         module("homeassistant.components", __path__=[])
         module(
             "homeassistant.components.sensor",
-            SensorDeviceClass=types.SimpleNamespace(TEMPERATURE="temperature", PRESSURE="pressure"),
+            SensorDeviceClass=types.SimpleNamespace(
+                TEMPERATURE="temperature", PRESSURE="pressure", POWER="power",
+                ENERGY="energy", FREQUENCY="frequency", ENUM="enum",
+            ),
             SensorStateClass=types.SimpleNamespace(MEASUREMENT="measurement"),
             SensorEntity=type("SensorEntity", (Entity,), {}),
             SensorEntityDescription=EntityDescription,
@@ -113,18 +116,26 @@ def platforms():
             WaterHeaterEntity=type("WaterHeaterEntity", (Entity,), {}),
             WaterHeaterEntityFeature=WaterHeaterEntityFeature,
         )
+        module(
+            "homeassistant.components.time",
+            TimeEntity=type("TimeEntity", (Entity,), {}),
+        )
         module("homeassistant.helpers.entity_platform", AddConfigEntryEntitiesCallback=object)
         module("homeassistant.helpers.typing", StateType=object)
         const = sys.modules["homeassistant.const"]
         monkeypatch.setattr(const, "EntityCategory", types.SimpleNamespace(DIAGNOSTIC="diagnostic", CONFIG="config"), raising=False)
         monkeypatch.setattr(const, "UnitOfPressure", types.SimpleNamespace(BAR="bar"), raising=False)
         monkeypatch.setattr(const, "UnitOfTemperature", types.SimpleNamespace(CELSIUS="°C"), raising=False)
+        monkeypatch.setattr(const, "UnitOfPower", types.SimpleNamespace(WATT="W"), raising=False)
+        monkeypatch.setattr(const, "UnitOfEnergy", types.SimpleNamespace(KILO_WATT_HOUR="kWh"), raising=False)
+        monkeypatch.setattr(const, "UnitOfFrequency", types.SimpleNamespace(HERTZ="Hz"), raising=False)
+        monkeypatch.setattr(const, "UnitOfElectricCurrent", types.SimpleNamespace(AMPERE="A"), raising=False)
         monkeypatch.setattr(const, "ATTR_TEMPERATURE", "temperature", raising=False)
         monkeypatch.setattr(
             sys.modules["homeassistant.helpers.update_coordinator"],
             "CoordinatorEntity", CoordinatorEntity, raising=False,
         )
-        names = ("sensor", "binary_sensor", "climate", "select", "number", "switch", "water_heater")
+        names = ("sensor", "binary_sensor", "climate", "select", "number", "switch", "water_heater", "time")
         module_names = [f"custom_components.elco_remocon.{name}" for name in names]
         for name in module_names:
             monkeypatch.delitem(sys.modules, name, raising=False)
@@ -154,20 +165,25 @@ def setup_entities(platforms, data, zone="1", flat_api=False):
     numbers = []
     switches = []
     water_heaters = []
+    times = []
     asyncio.run(platforms.sensor.async_setup_entry(hass, entry, sensors.extend))
     asyncio.run(platforms.binary_sensor.async_setup_entry(hass, entry, binaries.extend))
     asyncio.run(platforms.select.async_setup_entry(hass, entry, selects.extend))
     asyncio.run(platforms.number.async_setup_entry(hass, entry, numbers.extend))
     asyncio.run(platforms.switch.async_setup_entry(hass, entry, switches.extend))
     asyncio.run(platforms.water_heater.async_setup_entry(hass, entry, water_heaters.extend))
+    asyncio.run(platforms.time.async_setup_entry(hass, entry, times.extend))
     return types.SimpleNamespace(
         coordinator=coordinator, entry=entry, hass=hass,
-        sensors={entity.entity_description.key: entity for entity in sensors},
+        sensors={e.entity_description.key: e for e in sensors if hasattr(e, "entity_description")},
+        schedule_sensors=[e for e in sensors if type(e).__name__ == "ElcoScheduleSensor"],
+        schedule_day_sensors=[e for e in sensors if type(e).__name__ == "ElcoScheduleDaySensor"],
         binaries={entity.entity_description.key: entity for entity in binaries},
         selects={entity.entity_description.key: entity for entity in selects},
         numbers={entity.entity_description.key: entity for entity in numbers},
         switches={entity.entity_description.key: entity for entity in switches},
         water_heaters=water_heaters,
+        times=times,
     )
 
 
@@ -425,6 +441,130 @@ def test_dhw_mode_select_switches_from_off_to_timed_after_reload(platforms):
 
     assert written_modes == [1]
 
+# ----------------------------------------------------------------------
+# Schedule read-back sensors and writable time entities
+# ----------------------------------------------------------------------
+
+SCHEDULE_PROG = {
+    "timeProg": {
+        "progId": 7,
+        "weeklyPlan": {
+            "allowedTemp": [0, 1],
+            "maxSwitches": 6,
+            "plans": [
+                {"days": [
+                    {"day": d, "slices": [
+                        {"from": 0, "temp": 0},
+                        {"from": 360, "temp": 1},
+                        {"from": 1020, "temp": 0},
+                    ]}
+                    for d in range(7)
+                ]},
+            ],
+        },
+    }
+}
+
+
+def _schedule_data(**kwargs):
+    return RemoconData(time_progs={7: SCHEDULE_PROG, 1: SCHEDULE_PROG}, **kwargs)
+
+
+def test_schedule_day_sensors_created_7_per_writable_program(platforms):
+    state = setup_entities(platforms, _schedule_data(), flat_api=True)
+    # fixture data has progIds 1 and 7 -> 2 writable programs x 7 days = 14
+    assert len(state.schedule_day_sensors) == 2 * 7
+    assert not any("buffer" in e._attr_unique_id for e in state.schedule_day_sensors)
+    dhw_mon = next(e for e in state.schedule_day_sensors if "schedule_dhw_d1" in e._attr_unique_id)
+    assert dhw_mon._day == 1
+    assert dhw_mon.native_value == "06:00-17:00"
+    assert dhw_mon.extra_state_attributes["day"] == "mon"
+    assert len(dhw_mon.extra_state_attributes["timeline"]) == 96
+    z1_sat = next(e for e in state.schedule_day_sensors if "schedule_heating_z1_d6" in e._attr_unique_id)
+    assert z1_sat.native_value == "06:00-17:00"
+
+
+def test_schedule_sensors_created_only_with_programs(platforms):
+    state = setup_entities(platforms, _schedule_data(), flat_api=True)
+    keys = {e._attr_unique_id.rsplit("_", 1)[-1] for e in state.schedule_sensors}
+    assert any("schedule_dhw" in e._attr_unique_id for e in state.schedule_sensors)
+    assert any("schedule_heating_z1" in e._attr_unique_id for e in state.schedule_sensors)
+    # buffer progIds 4-6 are absent -> no buffer sensor
+    assert not any("schedule_buffer" in e._attr_unique_id for e in state.schedule_sensors)
+    # non-flat gateway -> no schedule sensors at all
+    state2 = setup_entities(platforms, _schedule_data(), flat_api=False)
+    assert state2.schedule_sensors == []
+
+
+def test_schedule_sensor_state_and_attributes(platforms):
+    state = setup_entities(platforms, _schedule_data(), flat_api=True)
+    sensor = next(e for e in state.schedule_sensors if "schedule_dhw" in e._attr_unique_id)
+    # every day has the 06:00-17:00 comfort block
+    assert sensor.native_value == "06:00-17:00"
+    attrs = sensor.extra_state_attributes
+    assert set(attrs["weekly"].keys()) == {"sun", "mon", "tue", "wed", "thu", "fri", "sat"}
+    assert attrs["weekly"]["mon"][1] == {"from": "06:00", "temp": 1}
+    assert len(attrs["timeline"]) == 96
+    assert attrs["timeline"][24] == "comfort"   # 06:00
+    assert attrs["timeline"][23] == "reduced"   # 05:45
+    assert attrs["timeline"][68] == "reduced"   # 17:00
+
+
+def test_time_entities_created_per_program_per_day(platforms):
+    state = setup_entities(platforms, _schedule_data(), flat_api=True)
+    # one start/end pair per writable program (z1 + dhw) PER DAY (7 days);
+    # buffer progIds 4-6 are read-only (SetTimeProg rejects them).
+    assert len(state.times) == 2 * 2 * 7
+    assert not any("buffer" in t._attr_unique_id for t in state.times)
+    starts = [t for t in state.times if t._part == "start" and "dhw" in t._attr_unique_id]
+    assert len(starts) == 7
+    days = {t._day for t in starts}
+    assert days == {0, 1, 2, 3, 4, 5, 6}
+    mon_start = next(t for t in starts if t._day == 1)
+    assert mon_start.native_value.hour == 6 and mon_start.native_value.minute == 0
+    ends = [t for t in state.times if t._part == "end" and "dhw" in t._attr_unique_id]
+    assert next(t for t in ends if t._day == 1).native_value.hour == 17
+
+
+def test_time_entities_absent_without_flat_api(platforms):
+    state = setup_entities(platforms, _schedule_data(), flat_api=False)
+    assert state.times == []
+
+
+def test_time_entity_write_calls_set_time_prog_slice_for_its_day(platforms):
+    from datetime import time as dt_time
+    state = setup_entities(platforms, _schedule_data(), flat_api=True)
+    written = []
+    state.coordinator.client = types.SimpleNamespace(
+        is_flat_api=True,
+        set_time_prog_slice=lambda prog, day, start, end: written.append((prog, day, start, end)),
+    )
+
+    async def add_executor_job(fn, *args):
+        return fn(*args)
+
+    state.hass.async_add_executor_job = add_executor_job
+    state.coordinator.async_request_refresh = lambda: asyncio.sleep(0)
+
+    # Wednesday (day 3) end entity: write 18:30 -> only day 3 changes
+    end_entity = next(
+        t for t in state.times
+        if "schedule_dhw_d3_end" in t._attr_unique_id
+    )
+    end_entity.hass = state.hass
+    asyncio.run(end_entity.async_set_value(dt_time(18, 30)))
+    assert written == [(7, 3, "06:00", "18:30")]
+
+    # Sunday (day 0) start entity: write 05:15 -> only day 0 changes
+    written.clear()
+    start_entity = next(
+        t for t in state.times
+        if "schedule_dhw_d0_start" in t._attr_unique_id
+    )
+    start_entity.hass = state.hass
+    asyncio.run(start_entity.async_set_value(dt_time(5, 15)))
+    assert written == [(7, 0, "05:15", "17:00")]
+
 
 def test_bsb_gateway_gets_water_heater_with_on_eco_off(platforms):
     """Legacy BSB gateways (Remocon-Net B) expose DHW writes via bsbPlantData,
@@ -456,3 +596,178 @@ def test_bsb_gateway_gets_water_heater_with_on_eco_off(platforms):
     asyncio.run(heater.async_set_operation_mode("eco"))
 
     assert written_modes == [0, 2]
+
+
+# ----------------------------------------------------------------------
+# set_time_program service (per-day / multi-block schedule writes)
+# ----------------------------------------------------------------------
+
+def _service_hass():
+    """Minimal hass stub capturing service registrations."""
+    services = {}
+
+    class _Services:
+        def async_register(self, domain, service, handler, schema=None):
+            services[(domain, service)] = (handler, schema)
+
+        def async_remove(self, domain, service):
+            services.pop((domain, service), None)
+
+    async def add_executor_job(fn, *args):
+        return fn(*args)
+
+    return types.SimpleNamespace(
+        services=_Services(), async_add_executor_job=add_executor_job,
+        _registered=services,
+    ), services
+
+
+def _run_service(platforms, handler_data, prog=7):
+    """Invoke the registered set_time_program handler with a fake call."""
+    import custom_components.elco_remocon as init_mod
+    hass, services = _service_hass()
+    calls = []
+    coordinator = types.SimpleNamespace(
+        client=types.SimpleNamespace(
+            set_time_prog_week=lambda p, b: calls.append(("week", p, b)),
+            set_time_prog_slice=lambda p, d, s, e: calls.append(("day", p, d, s, e)),
+        ),
+        async_request_refresh=lambda: asyncio.sleep(0),
+        async_config_entry_first_refresh=lambda: asyncio.sleep(0),
+    )
+    entry = types.SimpleNamespace(
+        entry_id="e1",
+        data={"email": "e", "password": "p", "gateway_id": "GW123", "zone": "1"},
+        async_on_unload=lambda fn: None,
+        add_update_listener=lambda fn: {"unsub": lambda: None},
+    )
+    hass.data = {init_mod.DOMAIN: {}}
+    hass.config_entries = types.SimpleNamespace(
+        async_forward_entry_setups=lambda *a, **k: asyncio.sleep(0)
+    )
+    # coordinator ctor needs hass only for super(); bypass by calling the
+    # handler registration directly through async_setup_entry is complex, so
+    # call the module-level registration path with a patched coordinator.
+    with patch.object(init_mod, "ElcoRemoconCoordinator", lambda hass, entry: coordinator):
+        asyncio.run(init_mod.async_setup_entry(hass, entry))
+    handler, _ = services[(init_mod.DOMAIN, "set_time_program")]
+    call = types.SimpleNamespace(data=handler_data)
+    asyncio.run(handler(call))
+    return calls
+
+
+def test_service_single_block_whole_week(platforms):
+    from datetime import time as dt_time
+    calls = _run_service(platforms, {
+        "program": "dhw", "comfort_start": dt_time(6, 45), "comfort_end": dt_time(22, 0),
+    })
+    assert calls == [("week", 7, [("06:45", "22:00")])]
+
+
+def test_service_single_day_uses_slice_write(platforms):
+    from datetime import time as dt_time
+    calls = _run_service(platforms, {
+        "program": "heating_z1", "day": "wednesday",
+        "comfort_start": dt_time(6, 0), "comfort_end": dt_time(8, 0),
+    })
+    assert calls == [("day", 1, 3, "06:00", "08:00")]  # wednesday = JS day 3
+
+
+def test_service_multiple_blocks_week(platforms):
+    from datetime import time as dt_time
+    calls = _run_service(platforms, {
+        "program": "dhw",
+        "blocks": [[dt_time(6, 0), dt_time(8, 0)], [dt_time(17, 0), dt_time(22, 0)]],
+    })
+    assert calls == [("week", 7, [("06:00", "08:00"), ("17:00", "22:00")])]
+
+
+def test_service_rejects_day_with_blocks(platforms):
+    from datetime import time as dt_time
+    with pytest.raises(ValueError):
+        _run_service(platforms, {
+            "program": "dhw", "day": "monday",
+            "blocks": [[dt_time(6, 0), dt_time(8, 0)]],
+        })
+
+
+def test_service_rejects_missing_times(platforms):
+    with pytest.raises(ValueError):
+        _run_service(platforms, {"program": "dhw"})
+
+
+# ----------------------------------------------------------------------
+# Regression: a day split across several plan entries must merge, not read empty
+# ----------------------------------------------------------------------
+
+SPLIT_DAY_PROG = {
+    "timeProg": {
+        "weeklyPlan": {
+            "allowedTemp": [0, 1],
+            "plans": [
+                {"days": [{"day": 1, "slices": [{"from": 0, "temp": 0}]}]},
+                {"days": [{"day": 1, "slices": [
+                    {"from": 360, "temp": 1}, {"from": 1020, "temp": 0},
+                ]}]},
+                {"days": [{"day": 2, "slices": [{"from": 0, "temp": 0}, {"from": 360, "temp": 1}, {"from": 1020, "temp": 0}]}]},
+            ],
+        }
+    }
+}
+
+
+def test_schedule_sensor_merges_day_split_across_plans(platforms):
+    from custom_components.elco_remocon.sensor import _prog_day_slices, _prog_week_map, _prog_timeline
+    # Monday (JS day 1) is split over two plan entries
+    slices = _prog_day_slices(SPLIT_DAY_PROG, 1)
+    assert len(slices) == 3
+    week = _prog_week_map(SPLIT_DAY_PROG)
+    assert [s["from"] for s in week["mon"]] == ["00:00", "06:00", "17:00"]
+    tl = _prog_timeline(SPLIT_DAY_PROG, 1)
+    assert tl[24] == "comfort" and tl[23] == "reduced" and tl[68] == "reduced"
+
+
+def test_time_blocks_merge_day_split_across_plans(platforms):
+    from custom_components.elco_remocon.time import _blocks_from_prog
+    blocks = _blocks_from_prog(SPLIT_DAY_PROG, day=1)
+    assert blocks == [(360, 1020)]
+
+
+# --- flat plan-level shape (live gateway: days: [ints], slices at plan level) ---
+FLAT_PLAN_PROG = {
+    "timeProg": {
+        "weeklyPlan": {
+            "allowedTemp": [0, 1],
+            "maxSwitches": 0,
+            "plans": [
+                {"days": [1, 2, 3, 4, 5, 6, 0],
+                 "slices": [{"from": 0, "temp": 0}, {"from": 390, "temp": 1}, {"from": 1320, "temp": 0}]},
+            ],
+        }
+    }
+}
+
+
+def test_schedule_sensor_reads_flat_plan_level_shape(platforms):
+    from custom_components.elco_remocon.sensor import _prog_week_map, _prog_day_slices
+    week = _prog_week_map(FLAT_PLAN_PROG)
+    assert week["mon"] == [
+        {"from": "00:00", "temp": 0},
+        {"from": "06:30", "temp": 1},
+        {"from": "22:00", "temp": 0},
+    ]
+    assert week["sun"] == week["mon"]
+    assert len(_prog_day_slices(FLAT_PLAN_PROG, 3)) == 3
+
+
+def test_blocks_from_prog_reads_flat_plan_level_shape(platforms):
+    from custom_components.elco_remocon.time import _blocks_from_prog
+    assert _blocks_from_prog(FLAT_PLAN_PROG, day=1) == [(390, 1320)]
+
+
+def test_blocks_from_prog_per_day_flat_shape(platforms):
+    # flat plan covers all days with one slice set; per-day extraction must
+    # return the same block for each day and [] for days not in the plan
+    from custom_components.elco_remocon.time import _blocks_from_prog
+    for d in (1, 2, 3, 4, 5, 6, 0):
+        assert _blocks_from_prog(FLAT_PLAN_PROG, day=d) == [(390, 1320)]

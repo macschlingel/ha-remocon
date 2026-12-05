@@ -18,6 +18,17 @@
       "no_data": "Keine Daten von der Anlage erhalten. Gateway ID korrekt?"
     }
   },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Remocon-Net Optionen",
+        "description": "Abfrageintervall in Sekunden. 60 s löst 10-minütige Wärmepumpen-Laufphasen gut auf; Standard ist 120 s.",
+        "data": {
+          "scan_interval": "Abfrageintervall (Sekunden, 30–600)"
+        }
+      }
+    }
+  },
   "entity": {
     "sensor": {
       "outside_temperature": {
@@ -43,6 +54,105 @@
       },
       "dhw_reduced_temp": {
         "name": "Warmwasser-Absenktemperatur"
+      },
+      "schedule_heating_z1": {
+        "name": "Heizkreis 1 Zeitplan"
+      },
+      "schedule_heating_z2": {
+        "name": "Heizkreis 2 Zeitplan"
+      },
+      "schedule_heating_z3": {
+        "name": "Heizkreis 3 Zeitplan"
+      },
+      "schedule_dhw": {
+        "name": "Warmwasser Zeitplan"
+      },
+      "schedule_buffer": {
+        "name": "Puffer Zeitplan"
+      },
+      "schedule_heating_z1_day0": {
+        "name": "Heizkreis 1 Sonntag zeitplan"
+      },
+      "schedule_heating_z1_day1": {
+        "name": "Heizkreis 1 Montag zeitplan"
+      },
+      "schedule_heating_z1_day2": {
+        "name": "Heizkreis 1 Dienstag zeitplan"
+      },
+      "schedule_heating_z1_day3": {
+        "name": "Heizkreis 1 Mittwoch zeitplan"
+      },
+      "schedule_heating_z1_day4": {
+        "name": "Heizkreis 1 Donnerstag zeitplan"
+      },
+      "schedule_heating_z1_day5": {
+        "name": "Heizkreis 1 Freitag zeitplan"
+      },
+      "schedule_heating_z1_day6": {
+        "name": "Heizkreis 1 Samstag zeitplan"
+      },
+      "schedule_heating_z2_day0": {
+        "name": "Heizkreis 2 Sonntag zeitplan"
+      },
+      "schedule_heating_z2_day1": {
+        "name": "Heizkreis 2 Montag zeitplan"
+      },
+      "schedule_heating_z2_day2": {
+        "name": "Heizkreis 2 Dienstag zeitplan"
+      },
+      "schedule_heating_z2_day3": {
+        "name": "Heizkreis 2 Mittwoch zeitplan"
+      },
+      "schedule_heating_z2_day4": {
+        "name": "Heizkreis 2 Donnerstag zeitplan"
+      },
+      "schedule_heating_z2_day5": {
+        "name": "Heizkreis 2 Freitag zeitplan"
+      },
+      "schedule_heating_z2_day6": {
+        "name": "Heizkreis 2 Samstag zeitplan"
+      },
+      "schedule_heating_z3_day0": {
+        "name": "Heizkreis 3 Sonntag zeitplan"
+      },
+      "schedule_heating_z3_day1": {
+        "name": "Heizkreis 3 Montag zeitplan"
+      },
+      "schedule_heating_z3_day2": {
+        "name": "Heizkreis 3 Dienstag zeitplan"
+      },
+      "schedule_heating_z3_day3": {
+        "name": "Heizkreis 3 Mittwoch zeitplan"
+      },
+      "schedule_heating_z3_day4": {
+        "name": "Heizkreis 3 Donnerstag zeitplan"
+      },
+      "schedule_heating_z3_day5": {
+        "name": "Heizkreis 3 Freitag zeitplan"
+      },
+      "schedule_heating_z3_day6": {
+        "name": "Heizkreis 3 Samstag zeitplan"
+      },
+      "schedule_dhw_day0": {
+        "name": "Warmwasser Sonntag zeitplan"
+      },
+      "schedule_dhw_day1": {
+        "name": "Warmwasser Montag zeitplan"
+      },
+      "schedule_dhw_day2": {
+        "name": "Warmwasser Dienstag zeitplan"
+      },
+      "schedule_dhw_day3": {
+        "name": "Warmwasser Mittwoch zeitplan"
+      },
+      "schedule_dhw_day4": {
+        "name": "Warmwasser Donnerstag zeitplan"
+      },
+      "schedule_dhw_day5": {
+        "name": "Warmwasser Freitag zeitplan"
+      },
+      "schedule_dhw_day6": {
+        "name": "Warmwasser Samstag zeitplan"
       }
     },
     "binary_sensor": {
@@ -113,6 +223,204 @@
       },
       "quiet_mode": {
         "name": "Leiser Betrieb"
+      }
+    },
+    "time": {
+      "schedule_heating_z1_day0_start": {
+        "name": "Heizkreis 1 Sonntag Start"
+      },
+      "schedule_heating_z1_day0_end": {
+        "name": "Heizkreis 1 Sonntag Ende"
+      },
+      "schedule_heating_z1_day1_start": {
+        "name": "Heizkreis 1 Montag Start"
+      },
+      "schedule_heating_z1_day1_end": {
+        "name": "Heizkreis 1 Montag Ende"
+      },
+      "schedule_heating_z1_day2_start": {
+        "name": "Heizkreis 1 Dienstag Start"
+      },
+      "schedule_heating_z1_day2_end": {
+        "name": "Heizkreis 1 Dienstag Ende"
+      },
+      "schedule_heating_z1_day3_start": {
+        "name": "Heizkreis 1 Mittwoch Start"
+      },
+      "schedule_heating_z1_day3_end": {
+        "name": "Heizkreis 1 Mittwoch Ende"
+      },
+      "schedule_heating_z1_day4_start": {
+        "name": "Heizkreis 1 Donnerstag Start"
+      },
+      "schedule_heating_z1_day4_end": {
+        "name": "Heizkreis 1 Donnerstag Ende"
+      },
+      "schedule_heating_z1_day5_start": {
+        "name": "Heizkreis 1 Freitag Start"
+      },
+      "schedule_heating_z1_day5_end": {
+        "name": "Heizkreis 1 Freitag Ende"
+      },
+      "schedule_heating_z1_day6_start": {
+        "name": "Heizkreis 1 Samstag Start"
+      },
+      "schedule_heating_z1_day6_end": {
+        "name": "Heizkreis 1 Samstag Ende"
+      },
+      "schedule_heating_z2_day0_start": {
+        "name": "Heizkreis 2 Sonntag Start"
+      },
+      "schedule_heating_z2_day0_end": {
+        "name": "Heizkreis 2 Sonntag Ende"
+      },
+      "schedule_heating_z2_day1_start": {
+        "name": "Heizkreis 2 Montag Start"
+      },
+      "schedule_heating_z2_day1_end": {
+        "name": "Heizkreis 2 Montag Ende"
+      },
+      "schedule_heating_z2_day2_start": {
+        "name": "Heizkreis 2 Dienstag Start"
+      },
+      "schedule_heating_z2_day2_end": {
+        "name": "Heizkreis 2 Dienstag Ende"
+      },
+      "schedule_heating_z2_day3_start": {
+        "name": "Heizkreis 2 Mittwoch Start"
+      },
+      "schedule_heating_z2_day3_end": {
+        "name": "Heizkreis 2 Mittwoch Ende"
+      },
+      "schedule_heating_z2_day4_start": {
+        "name": "Heizkreis 2 Donnerstag Start"
+      },
+      "schedule_heating_z2_day4_end": {
+        "name": "Heizkreis 2 Donnerstag Ende"
+      },
+      "schedule_heating_z2_day5_start": {
+        "name": "Heizkreis 2 Freitag Start"
+      },
+      "schedule_heating_z2_day5_end": {
+        "name": "Heizkreis 2 Freitag Ende"
+      },
+      "schedule_heating_z2_day6_start": {
+        "name": "Heizkreis 2 Samstag Start"
+      },
+      "schedule_heating_z2_day6_end": {
+        "name": "Heizkreis 2 Samstag Ende"
+      },
+      "schedule_heating_z3_day0_start": {
+        "name": "Heizkreis 3 Sonntag Start"
+      },
+      "schedule_heating_z3_day0_end": {
+        "name": "Heizkreis 3 Sonntag Ende"
+      },
+      "schedule_heating_z3_day1_start": {
+        "name": "Heizkreis 3 Montag Start"
+      },
+      "schedule_heating_z3_day1_end": {
+        "name": "Heizkreis 3 Montag Ende"
+      },
+      "schedule_heating_z3_day2_start": {
+        "name": "Heizkreis 3 Dienstag Start"
+      },
+      "schedule_heating_z3_day2_end": {
+        "name": "Heizkreis 3 Dienstag Ende"
+      },
+      "schedule_heating_z3_day3_start": {
+        "name": "Heizkreis 3 Mittwoch Start"
+      },
+      "schedule_heating_z3_day3_end": {
+        "name": "Heizkreis 3 Mittwoch Ende"
+      },
+      "schedule_heating_z3_day4_start": {
+        "name": "Heizkreis 3 Donnerstag Start"
+      },
+      "schedule_heating_z3_day4_end": {
+        "name": "Heizkreis 3 Donnerstag Ende"
+      },
+      "schedule_heating_z3_day5_start": {
+        "name": "Heizkreis 3 Freitag Start"
+      },
+      "schedule_heating_z3_day5_end": {
+        "name": "Heizkreis 3 Freitag Ende"
+      },
+      "schedule_heating_z3_day6_start": {
+        "name": "Heizkreis 3 Samstag Start"
+      },
+      "schedule_heating_z3_day6_end": {
+        "name": "Heizkreis 3 Samstag Ende"
+      },
+      "schedule_dhw_day0_start": {
+        "name": "Warmwasser Sonntag Start"
+      },
+      "schedule_dhw_day0_end": {
+        "name": "Warmwasser Sonntag Ende"
+      },
+      "schedule_dhw_day1_start": {
+        "name": "Warmwasser Montag Start"
+      },
+      "schedule_dhw_day1_end": {
+        "name": "Warmwasser Montag Ende"
+      },
+      "schedule_dhw_day2_start": {
+        "name": "Warmwasser Dienstag Start"
+      },
+      "schedule_dhw_day2_end": {
+        "name": "Warmwasser Dienstag Ende"
+      },
+      "schedule_dhw_day3_start": {
+        "name": "Warmwasser Mittwoch Start"
+      },
+      "schedule_dhw_day3_end": {
+        "name": "Warmwasser Mittwoch Ende"
+      },
+      "schedule_dhw_day4_start": {
+        "name": "Warmwasser Donnerstag Start"
+      },
+      "schedule_dhw_day4_end": {
+        "name": "Warmwasser Donnerstag Ende"
+      },
+      "schedule_dhw_day5_start": {
+        "name": "Warmwasser Freitag Start"
+      },
+      "schedule_dhw_day5_end": {
+        "name": "Warmwasser Freitag Ende"
+      },
+      "schedule_dhw_day6_start": {
+        "name": "Warmwasser Samstag Start"
+      },
+      "schedule_dhw_day6_end": {
+        "name": "Warmwasser Samstag Ende"
+      }
+    }
+  },
+  "services": {
+    "set_time_program": {
+      "name": "Zeitprogramm setzen",
+      "description": "Setzt ein Zeitprogramm (Warmwasser oder Heizkreis): ein Block (comfort_start/comfort_end), optional nur fuer einen Tag (day), oder mehrere Bloecke (blocks) fuer die ganze Woche.",
+      "fields": {
+        "program": {
+          "name": "Programm",
+          "description": "heating_z1..3 oder dhw"
+        },
+        "day": {
+          "name": "Tag",
+          "description": "Optionaler einzelner Wochentag (sunday..saturday)"
+        },
+        "comfort_start": {
+          "name": "Komfort-Start",
+          "description": "Start des Komfort-Blocks (HH:MM)"
+        },
+        "comfort_end": {
+          "name": "Komfort-Ende",
+          "description": "Ende des Komfort-Blocks (HH:MM)"
+        },
+        "blocks": {
+          "name": "Bloecke",
+          "description": "Liste von [start, ende] Paaren (max. 3), gilt fuer die ganze Woche"
+        }
       }
     }
   }

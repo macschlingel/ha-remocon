@@ -18,6 +18,17 @@
       "no_data": "No data received from the system. Is the Gateway ID correct?"
     }
   },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Remocon-Net options",
+        "description": "Poll interval in seconds. 60 s resolves 10-minute heat-pump run phases well; the default is 120 s.",
+        "data": {
+          "scan_interval": "Poll interval (seconds, 30–600)"
+        }
+      }
+    }
+  },
   "entity": {
     "sensor": {
       "outside_temperature": {
@@ -43,6 +54,105 @@
       },
       "dhw_reduced_temp": {
         "name": "DHW Reduced Temperature"
+      },
+      "schedule_heating_z1": {
+        "name": "Heating Zone 1 Schedule"
+      },
+      "schedule_heating_z2": {
+        "name": "Heating Zone 2 Schedule"
+      },
+      "schedule_heating_z3": {
+        "name": "Heating Zone 3 Schedule"
+      },
+      "schedule_dhw": {
+        "name": "DHW Schedule"
+      },
+      "schedule_buffer": {
+        "name": "Buffer Schedule"
+      },
+      "schedule_heating_z1_day0": {
+        "name": "Heating Zone 1 Sunday schedule"
+      },
+      "schedule_heating_z1_day1": {
+        "name": "Heating Zone 1 Monday schedule"
+      },
+      "schedule_heating_z1_day2": {
+        "name": "Heating Zone 1 Tuesday schedule"
+      },
+      "schedule_heating_z1_day3": {
+        "name": "Heating Zone 1 Wednesday schedule"
+      },
+      "schedule_heating_z1_day4": {
+        "name": "Heating Zone 1 Thursday schedule"
+      },
+      "schedule_heating_z1_day5": {
+        "name": "Heating Zone 1 Friday schedule"
+      },
+      "schedule_heating_z1_day6": {
+        "name": "Heating Zone 1 Saturday schedule"
+      },
+      "schedule_heating_z2_day0": {
+        "name": "Heating Zone 2 Sunday schedule"
+      },
+      "schedule_heating_z2_day1": {
+        "name": "Heating Zone 2 Monday schedule"
+      },
+      "schedule_heating_z2_day2": {
+        "name": "Heating Zone 2 Tuesday schedule"
+      },
+      "schedule_heating_z2_day3": {
+        "name": "Heating Zone 2 Wednesday schedule"
+      },
+      "schedule_heating_z2_day4": {
+        "name": "Heating Zone 2 Thursday schedule"
+      },
+      "schedule_heating_z2_day5": {
+        "name": "Heating Zone 2 Friday schedule"
+      },
+      "schedule_heating_z2_day6": {
+        "name": "Heating Zone 2 Saturday schedule"
+      },
+      "schedule_heating_z3_day0": {
+        "name": "Heating Zone 3 Sunday schedule"
+      },
+      "schedule_heating_z3_day1": {
+        "name": "Heating Zone 3 Monday schedule"
+      },
+      "schedule_heating_z3_day2": {
+        "name": "Heating Zone 3 Tuesday schedule"
+      },
+      "schedule_heating_z3_day3": {
+        "name": "Heating Zone 3 Wednesday schedule"
+      },
+      "schedule_heating_z3_day4": {
+        "name": "Heating Zone 3 Thursday schedule"
+      },
+      "schedule_heating_z3_day5": {
+        "name": "Heating Zone 3 Friday schedule"
+      },
+      "schedule_heating_z3_day6": {
+        "name": "Heating Zone 3 Saturday schedule"
+      },
+      "schedule_dhw_day0": {
+        "name": "DHW Sunday schedule"
+      },
+      "schedule_dhw_day1": {
+        "name": "DHW Monday schedule"
+      },
+      "schedule_dhw_day2": {
+        "name": "DHW Tuesday schedule"
+      },
+      "schedule_dhw_day3": {
+        "name": "DHW Wednesday schedule"
+      },
+      "schedule_dhw_day4": {
+        "name": "DHW Thursday schedule"
+      },
+      "schedule_dhw_day5": {
+        "name": "DHW Friday schedule"
+      },
+      "schedule_dhw_day6": {
+        "name": "DHW Saturday schedule"
       }
     },
     "binary_sensor": {
@@ -113,6 +223,204 @@
       },
       "quiet_mode": {
         "name": "Quiet Mode"
+      }
+    },
+    "time": {
+      "schedule_heating_z1_day0_start": {
+        "name": "Heating Zone 1 Sunday Start"
+      },
+      "schedule_heating_z1_day0_end": {
+        "name": "Heating Zone 1 Sunday End"
+      },
+      "schedule_heating_z1_day1_start": {
+        "name": "Heating Zone 1 Monday Start"
+      },
+      "schedule_heating_z1_day1_end": {
+        "name": "Heating Zone 1 Monday End"
+      },
+      "schedule_heating_z1_day2_start": {
+        "name": "Heating Zone 1 Tuesday Start"
+      },
+      "schedule_heating_z1_day2_end": {
+        "name": "Heating Zone 1 Tuesday End"
+      },
+      "schedule_heating_z1_day3_start": {
+        "name": "Heating Zone 1 Wednesday Start"
+      },
+      "schedule_heating_z1_day3_end": {
+        "name": "Heating Zone 1 Wednesday End"
+      },
+      "schedule_heating_z1_day4_start": {
+        "name": "Heating Zone 1 Thursday Start"
+      },
+      "schedule_heating_z1_day4_end": {
+        "name": "Heating Zone 1 Thursday End"
+      },
+      "schedule_heating_z1_day5_start": {
+        "name": "Heating Zone 1 Friday Start"
+      },
+      "schedule_heating_z1_day5_end": {
+        "name": "Heating Zone 1 Friday End"
+      },
+      "schedule_heating_z1_day6_start": {
+        "name": "Heating Zone 1 Saturday Start"
+      },
+      "schedule_heating_z1_day6_end": {
+        "name": "Heating Zone 1 Saturday End"
+      },
+      "schedule_heating_z2_day0_start": {
+        "name": "Heating Zone 2 Sunday Start"
+      },
+      "schedule_heating_z2_day0_end": {
+        "name": "Heating Zone 2 Sunday End"
+      },
+      "schedule_heating_z2_day1_start": {
+        "name": "Heating Zone 2 Monday Start"
+      },
+      "schedule_heating_z2_day1_end": {
+        "name": "Heating Zone 2 Monday End"
+      },
+      "schedule_heating_z2_day2_start": {
+        "name": "Heating Zone 2 Tuesday Start"
+      },
+      "schedule_heating_z2_day2_end": {
+        "name": "Heating Zone 2 Tuesday End"
+      },
+      "schedule_heating_z2_day3_start": {
+        "name": "Heating Zone 2 Wednesday Start"
+      },
+      "schedule_heating_z2_day3_end": {
+        "name": "Heating Zone 2 Wednesday End"
+      },
+      "schedule_heating_z2_day4_start": {
+        "name": "Heating Zone 2 Thursday Start"
+      },
+      "schedule_heating_z2_day4_end": {
+        "name": "Heating Zone 2 Thursday End"
+      },
+      "schedule_heating_z2_day5_start": {
+        "name": "Heating Zone 2 Friday Start"
+      },
+      "schedule_heating_z2_day5_end": {
+        "name": "Heating Zone 2 Friday End"
+      },
+      "schedule_heating_z2_day6_start": {
+        "name": "Heating Zone 2 Saturday Start"
+      },
+      "schedule_heating_z2_day6_end": {
+        "name": "Heating Zone 2 Saturday End"
+      },
+      "schedule_heating_z3_day0_start": {
+        "name": "Heating Zone 3 Sunday Start"
+      },
+      "schedule_heating_z3_day0_end": {
+        "name": "Heating Zone 3 Sunday End"
+      },
+      "schedule_heating_z3_day1_start": {
+        "name": "Heating Zone 3 Monday Start"
+      },
+      "schedule_heating_z3_day1_end": {
+        "name": "Heating Zone 3 Monday End"
+      },
+      "schedule_heating_z3_day2_start": {
+        "name": "Heating Zone 3 Tuesday Start"
+      },
+      "schedule_heating_z3_day2_end": {
+        "name": "Heating Zone 3 Tuesday End"
+      },
+      "schedule_heating_z3_day3_start": {
+        "name": "Heating Zone 3 Wednesday Start"
+      },
+      "schedule_heating_z3_day3_end": {
+        "name": "Heating Zone 3 Wednesday End"
+      },
+      "schedule_heating_z3_day4_start": {
+        "name": "Heating Zone 3 Thursday Start"
+      },
+      "schedule_heating_z3_day4_end": {
+        "name": "Heating Zone 3 Thursday End"
+      },
+      "schedule_heating_z3_day5_start": {
+        "name": "Heating Zone 3 Friday Start"
+      },
+      "schedule_heating_z3_day5_end": {
+        "name": "Heating Zone 3 Friday End"
+      },
+      "schedule_heating_z3_day6_start": {
+        "name": "Heating Zone 3 Saturday Start"
+      },
+      "schedule_heating_z3_day6_end": {
+        "name": "Heating Zone 3 Saturday End"
+      },
+      "schedule_dhw_day0_start": {
+        "name": "DHW Sunday Start"
+      },
+      "schedule_dhw_day0_end": {
+        "name": "DHW Sunday End"
+      },
+      "schedule_dhw_day1_start": {
+        "name": "DHW Monday Start"
+      },
+      "schedule_dhw_day1_end": {
+        "name": "DHW Monday End"
+      },
+      "schedule_dhw_day2_start": {
+        "name": "DHW Tuesday Start"
+      },
+      "schedule_dhw_day2_end": {
+        "name": "DHW Tuesday End"
+      },
+      "schedule_dhw_day3_start": {
+        "name": "DHW Wednesday Start"
+      },
+      "schedule_dhw_day3_end": {
+        "name": "DHW Wednesday End"
+      },
+      "schedule_dhw_day4_start": {
+        "name": "DHW Thursday Start"
+      },
+      "schedule_dhw_day4_end": {
+        "name": "DHW Thursday End"
+      },
+      "schedule_dhw_day5_start": {
+        "name": "DHW Friday Start"
+      },
+      "schedule_dhw_day5_end": {
+        "name": "DHW Friday End"
+      },
+      "schedule_dhw_day6_start": {
+        "name": "DHW Saturday Start"
+      },
+      "schedule_dhw_day6_end": {
+        "name": "DHW Saturday End"
+      }
+    }
+  },
+  "services": {
+    "set_time_program": {
+      "name": "Set time program",
+      "description": "Set a time program (DHW or heating zone): a single block (comfort_start/comfort_end), optionally for one day only, or multiple blocks for the whole week.",
+      "fields": {
+        "program": {
+          "name": "Program",
+          "description": "heating_z1..3 or dhw"
+        },
+        "day": {
+          "name": "Day",
+          "description": "Optional single weekday (sunday..saturday)"
+        },
+        "comfort_start": {
+          "name": "Comfort start",
+          "description": "Start of the comfort block (HH:MM)"
+        },
+        "comfort_end": {
+          "name": "Comfort end",
+          "description": "End of the comfort block (HH:MM)"
+        },
+        "blocks": {
+          "name": "Blocks",
+          "description": "List of [start, end] pairs (max 3), applied to the whole week"
+        }
       }
     }
   }
