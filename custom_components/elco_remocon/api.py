@@ -75,9 +75,50 @@ FLAT_RELEVANT_ITEM_IDS = {
     "ZoneComfortTemp", "ZoneEconomyTemp", "ZoneDesiredTemp", "ZoneMeasuredTemp",
     "ZoneMode", "ZoneHeatRequest", "OutsideTemp", "DhwStorageTemperature",
     "DhwTimeProgComfortTemp", "DhwTimeProgEconomyTemp", "DhwMode",
-    "IsHeatingPumpOn", "HeatingCircuitPressure", "ChFlowSetpointTemp",
+    "IsHeatingPumpOn", "HeatingCircuitPressure",    "ChFlowSetpointTemp",
     "IsDhwBoost", "IsQuite", "PlantMode",
+    # Diagnostics (Phase 2 of the nightly-peaks plan). Live-verified on the
+    # Aerotop MONO 15.2 ODU (GALEVO) gateway 2026-11-05. NOTE: measured flow is
+    # HeatingFlowTemp (NOT ChFlowTemp, which this gateway omits); menuItem 349
+    # is a broken sentinel here. No instantaneous power / compressor-frequency
+    # dataItem exists on this gateway - use Shelly 3EM / SHM2 for power.
+    "HeatingFlowTemp", "HeatingFlowOffset", "IsResistorOn", "DefrostActive",
+    "DhwHeatRequest",
 }
+
+# menuItems (numbered controller parameters, GET /api/v2/menuItems/{gw}).
+# ONE unsupported number fails the whole batch with HTTP 500, so each ID is
+# requested on its own and failures are isolated. Live-verified on the
+# Aerotop MONO 15.2 ODU (GALEVO) gateway 2026-11-05; IDs that return EMPTY or
+# 500 on a given plant are simply absent from the result.
+# NOTE: menuItem 349 ("CH flow temperature") returns a raw sentinel (3276.0)
+# on this gateway, NOT a temperature - do not use it. Measured flow comes from
+# the HeatingFlowTemp dataItem / menuItem 348 instead.
+FLAT_MENU_ITEM_IDS = (119, 130, 146, 302, 303, 304, 305, 339, 340, 341, 348, 391)
+
+# EM20 consumption report: GET /api/v2/remote/reports/{gw}/consSequencesApi8
+# Returns [{"k": type, "p": period, "v": [kWh buckets]}]. k=1 CH electricity,
+# k=2 DHW electricity, k=3 cooling. p=1 -> 24 x 2h buckets (last 48 h),
+# p=2 -> last 7 days, p=3 -> previous-month days + current-month days to date,
+# p=4 -> completed months (last entry = previous month).
+CONSUMPTION_REPORT_PATH = "/api/v2/remote/reports/{gw}/consSequencesApi8?usages=Ch%2CDhw%2CCooling"
+CONSUMPTION_KIND_CH = 1
+CONSUMPTION_KIND_DHW = 2
+CONSUMPTION_PERIOD_BUCKETS = 1
+CONSUMPTION_PERIOD_DAYS = 2
+CONSUMPTION_PERIOD_MONTH_DAYS = 3
+CONSUMPTION_PERIOD_MONTHS = 4
+
+# Seconds between EM20 consumption-report polls (the cloud updates the 2-hour
+# buckets at even hours; polling faster is pointless).
+METERING_POLL_INTERVAL = 900
+
+
+def _persisted_max(entry: Any) -> Optional[float]:
+    """Max value of one persisted lifetime store entry ({"max": ...}); None if absent."""
+    if isinstance(entry, dict) and entry.get("max") is not None:
+        return float(entry["max"])
+    return None
 
 DHW_WRITE_REQUIRED_ITEM_IDS = (
     "DhwTimeProgComfortTemp",
@@ -89,6 +130,15 @@ DHW_WRITE_OPTIONAL_ITEM_IDS = (
     "IsDhwBoost",
 )
 DHW_WRITE_ITEM_IDS = DHW_WRITE_REQUIRED_ITEM_IDS + DHW_WRITE_OPTIONAL_ITEM_IDS
+
+# Weekly time programs (R2 PlantTimeProg). progId map live-probed on GALEVO
+# gateways: 1-3 = heating zones, 7 = DHW; 4-6 are buffer candidates and are
+# only used when they return a real (non-placeholder) plan.
+TIME_PROG_HEATING_IDS = (1, 2, 3)
+TIME_PROG_DHW_ID = 7
+TIME_PROG_BUFFER_CANDIDATE_IDS = (4, 5, 6)
+TIME_PROG_WRITABLE_IDS = frozenset({*TIME_PROG_HEATING_IDS, TIME_PROG_DHW_ID})
+SCHEDULE_MAX_BLOCKS = 3
 
 # AJAX headers the R2 web app sends with every postJson/getJson call.
 AJAX_HEADERS = {
@@ -127,6 +177,45 @@ def _optional_temperature(value: Any) -> float | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return temperature if isfinite(temperature) else None
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    """Return value if it is a dict, else an empty dict.
+
+    The gateway is inconsistent about list entry types in PlantTimeProg
+    responses (days/slices entries are dicts in some plans, plain ints in
+    others); never call .get on a non-dict.
+    """
+    return value if isinstance(value, dict) else {}
+
+
+def _int_or(value: Any, default: int) -> int:
+    """int(value) when parseable, else default — 0 is a valid value."""
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def iter_plan_days(plan: Any):
+    """Yield (day_num, slices) for one weeklyPlan entry, tolerating both
+    shapes the gateway uses: ``{"days": [{"day": N, "slices": [...]}]}`` and
+    the flat ``{"days": [N, ...], "slices": [...]}`` (plan-level slices)."""
+    plan_d = _as_dict(plan)
+    days = plan_d.get("days") or []
+    plan_slices = plan_d.get("slices")
+    for entry in days:
+        if isinstance(entry, dict):
+            day_num = _int_or(entry.get("day"), -1)
+            slices = entry.get("slices")
+            if slices is None:
+                slices = plan_slices
+            yield day_num, slices if isinstance(slices, list) else []
+        else:
+            day_num = _int_or(entry, -1)
+            yield day_num, plan_slices if isinstance(plan_slices, list) else []
 
 
 class RemoconApiError(Exception):
@@ -188,14 +277,52 @@ class RemoconData:
     # System (from v2 API)
     system_pressure: Optional[float] = None
     flow_temperature: Optional[float] = None
+    # Diagnostics (flat R2 gateways; None when the gateway omits the item).
+    # NOTE: on flat R2, `flow_temperature` is the MEASURED flow temperature
+    # (`HeatingFlowTemp`; live-verified on Aerotop MONO 15.2 ODU 2026-11-05 —
+    # this gateway omits ChFlowTemp and menuItem 349 returns a raw sentinel).
+    # The setpoint is `flow_setpoint_temperature` (`ChFlowSetpointTemp`,
+    # menuItem 391 as fallback). The existing `flow_temp` entity unique ID is
+    # kept, but its semantics changed from setpoint to measured on flat R2.
+    flow_setpoint_temperature: Optional[float] = None
+    return_temperature: Optional[float] = None
+    power_w: Optional[float] = None
+    compressor_freq_hz: Optional[float] = None
+    compressor_modulation: Optional[float] = None
+    hp_water_temperature: Optional[float] = None
+    hp_outside_temp: Optional[float] = None
+    hp_mode: Optional[int] = None
+    backup_heater_on: Optional[bool] = None
+    dhw_heating_rod_on: Optional[bool] = None
+    defrost_active: Optional[bool] = None
+    dhw_request: Optional[bool] = None
+    heating_curve_offset: Optional[float] = None
+    # EM20 metering (slower, separate fetch; None when unavailable).
+    energy_consumed_ch_kwh: Optional[float] = None
+    energy_consumed_dhw_kwh: Optional[float] = None
+    energy_consumed_total_kwh: Optional[float] = None
+    # EM20 lifetime counters reconstructed from the day/month sequences
+    # (monotonic, clamped against gateway resets; None when unavailable).
+    energy_consumed_ch_lifetime_kwh: Optional[float] = None
+    energy_consumed_dhw_lifetime_kwh: Optional[float] = None
+    energy_consumed_total_lifetime_kwh: Optional[float] = None
     # Meta
     has_room_sensor: bool = False
+    # Weekly time programs keyed by progId (flat-R2 gateways only)
+    time_progs: dict[int, Any] = field(default_factory=dict)
 
 
 class RemoconClient:
     """Synchronous API client for Elco Remocon-Net."""
 
-    def __init__(self, email: str, password: str, gateway_id: str, zone: str = "1") -> None:
+    def __init__(
+        self,
+        email: str,
+        password: str,
+        gateway_id: str,
+        zone: str = "1",
+        persisted_lifetime: dict[str, Any] | None = None,
+    ) -> None:
         self._email = email
         self._password = password
         self._gateway_id = gateway_id
@@ -204,6 +331,64 @@ class RemoconClient:
         self._planthome_variant: _PlantHomeVariant | None = None
         self._flat_api = False
         self._last_logged_variant: _PlantHomeVariant | Literal["flat"] | None = None
+        self._last_time_progs: dict[int, Any] = {}
+        # Negative so the very first poll always fetches metering: right after a
+        # host/HAOS reboot time.monotonic() can still be below
+        # METERING_POLL_INTERVAL, and skipping the fetch on the first refresh
+        # would leave the energy sensors without data at entity setup.
+        self._last_metering_fetch: float = -METERING_POLL_INTERVAL
+        # Last successfully fetched EM20 kWh (ch, dhw, total); carried over
+        # between the rate-limited metering polls so the sensors don't flap to
+        # "unknown" every poll.
+        self._last_energy: tuple[Optional[float], Optional[float], Optional[float]] = (
+            None, None, None,
+        )
+        # Last successfully derived EM20 lifetime kWh (ch, dhw, total); carried
+        # over between the rate-limited metering polls and used to clamp the
+        # reconstructed counter against gateway resets (TOTAL_INCREASING).
+        self._last_lifetime_energy: tuple[Optional[float], Optional[float], Optional[float]] = (
+            None, None, None,
+        )
+        # Per-kind day/month-list rollover bookkeeping {"ch"/"dhw": {"p3": [...],
+        # "p4": [...], "base": kWh offset}}; seeded from the persisted store on
+        # HA restart.
+        self._lifetime_rollover: dict[str, dict[str, Any]] = {}
+        if persisted_lifetime is not None:
+            self.set_persisted_lifetime(persisted_lifetime)
+
+    def set_persisted_lifetime(self, persisted: dict[str, Any]) -> None:
+        """Seed the lifetime clamp and rollover state from the persisted store.
+
+        `persisted` is the v1 store shape {"ch"/"dhw": {"max", "p3", "p4",
+        "base"}, "total": {"max", "base"}}; missing keys seed as None/empty
+        (stores written before the p3 day list was tracked simply start
+        tracking it from the next poll, base unchanged).
+        """
+        self._last_lifetime_energy = (
+            _persisted_max(persisted.get("ch")),
+            _persisted_max(persisted.get("dhw")),
+            _persisted_max(persisted.get("total")),
+        )
+        self._lifetime_rollover = {}
+        for key in ("ch", "dhw"):
+            entry = persisted.get(key)
+            if not isinstance(entry, dict):
+                continue
+            self._lifetime_rollover[key] = {
+                "p3": [float(v) for v in entry.get("p3") or []],
+                "p4": [float(v) for v in entry.get("p4") or []],
+                "base": float(entry.get("base") or 0.0),
+            }
+
+    @property
+    def last_lifetime_energy(self) -> tuple[Optional[float], Optional[float], Optional[float]]:
+        """Last published lifetime kWh (ch, dhw, total); the disk-backed clamp seed."""
+        return self._last_lifetime_energy
+
+    @property
+    def lifetime_rollover(self) -> dict[str, dict[str, Any]]:
+        """Per-kind rollover state (last p3 day list, p4 month list + base offset)."""
+        return self._lifetime_rollover
 
     @property
     def is_flat_api(self) -> bool:
@@ -501,14 +686,156 @@ class RemoconClient:
         data = self._request("POST", path, json=payload)
         return {item["id"]: item.get("value") for item in data.get("items", [])} if isinstance(data, dict) else {}
 
+    def _get_menu_items(self) -> dict[int, Any]:
+        """Read numbered menuItems for flat-R2 diagnostics.
+
+        All IDs in FLAT_MENU_ITEM_IDS are live-verified on the Aerotop MONO
+        15.2 ODU gateway, so they are requested in ONE batched call (~3 s).
+        If the batch fails (e.g. a different plant where one ID is unsupported
+        and 500s the whole request), fall back to per-ID requests so a single
+        bad ID cannot break the others.
+        Returns {menu_id: item-dict}; missing/failed IDs are absent.
+        """
+        ids = list(FLAT_MENU_ITEM_IDS)
+        try:
+            data = self._request(
+                "GET",
+                f"/api/v2/menuItems/{self._gateway_id}?menuItems={','.join(map(str, ids))}",
+            )
+            if isinstance(data, list):
+                out = {
+                    int(item["id"]): item
+                    for item in data
+                    if isinstance(item, dict) and item.get("id") is not None
+                    and int(item["id"]) in set(ids)
+                }
+                if len(out) == len(ids):
+                    return out
+                _LOGGER.debug(
+                    "Batched menuItems returned %d/%d IDs, falling back to per-ID", len(out), len(ids)
+                )
+        except (RemoconConnectionError, RemoconDataError) as err:
+            _LOGGER.debug("Batched menuItems request failed, falling back to per-ID: %s", err)
+        # Fallback: one request per ID (a single unsupported number fails the
+        # whole batch with HTTP 500 on some plants).
+        out = {}
+        for menu_id in ids:
+            try:
+                data = self._request(
+                    "GET",
+                    f"/api/v2/menuItems/{self._gateway_id}?menuItems={menu_id}",
+                )
+            except (RemoconConnectionError, RemoconDataError) as err:
+                _LOGGER.debug("menuItem %s unavailable: %s", menu_id, err)
+                continue
+            items = data if isinstance(data, list) else []
+            for item in items:
+                if isinstance(item, dict) and item.get("id") == menu_id:
+                    out[menu_id] = item
+                    break
+        return out
+
+    def get_consumption_report(self) -> dict[tuple[int, int], list[float]]:
+        """Fetch the EM20 consumption report and index it as {(k, p): [kWh]}.
+
+        Raises RemoconConnectionError/RemoconDataError on failure; callers
+        treat metering as optional.
+        """
+        path = CONSUMPTION_REPORT_PATH.format(gw=self._gateway_id)
+        data = self._request("GET", path)
+        out: dict[tuple[int, int], list[float]] = {}
+        for seq in data if isinstance(data, list) else []:
+            if not isinstance(seq, dict):
+                continue
+            try:
+                key = (int(seq["k"]), int(seq["p"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            try:
+                out[key] = [float(v or 0) for v in seq.get("v") or []]
+            except (TypeError, ValueError):
+                continue
+        return out
+
     def get_data(self) -> RemoconData:
         """Fetch all data and return a RemoconData object."""
         raw = self._get_raw()
         if not isinstance(raw, dict):
             raise RemoconDataError(f"Unexpected data format from API: {type(raw)}")
-            
+
         if self._flat_api:
-            return self._flat_data(raw)
+            # Some diagnostics are only exposed via the v2 dataItems API, not
+            # in the flat PlantHome response (live-verified on Aerotop MONO:
+            # HeatingFlowTemp/HeatingFlowOffset answer only with zn=zone).
+            try:
+                zone_num = int(self._zone)
+                sys_items = self._get_system_items([
+                    {"id": "HeatingFlowTemp", "zn": zone_num},
+                    {"id": "HeatingFlowOffset", "zn": zone_num},
+                    {"id": "ChFlowTemp", "zn": 0},
+                    {"id": "ChReturnTemp", "zn": 0},
+                ])
+                for item_id, val in sys_items.items():
+                    if val is not None and item_id not in raw:
+                        raw[item_id] = {"id": item_id, "value": val}
+            except Exception as err:  # noqa: BLE001 - diagnostics are optional
+                _LOGGER.debug("v2 system items unavailable: %s", err)
+            data = self._flat_data(raw)
+            # menuItems: numbered controller parameters (backup heater, HP
+            # mode, measured flow temp). Diagnostics only — a failure here
+            # must never fail the main poll.
+            try:
+                menu_items = self._get_menu_items()
+            except Exception as err:  # noqa: BLE001 - diagnostics are optional
+                _LOGGER.debug("menuItems fetch failed, diagnostics partial: %s", err)
+                menu_items = {}
+            self._apply_menu_items(data, menu_items)
+            # EM20 metering on a slower cadence: only re-fetch when the
+            # interval elapsed; between fetches keep the last known values so
+            # the energy sensors do not flap to unknown every poll.
+            now = time.monotonic()
+            if now - self._last_metering_fetch >= METERING_POLL_INTERVAL:
+                self._last_metering_fetch = now
+                try:
+                    report = self.get_consumption_report()
+                    self._apply_consumption(
+                        data, report, self._last_lifetime_energy, self._lifetime_rollover
+                    )
+                    self._last_energy = (
+                        data.energy_consumed_ch_kwh,
+                        data.energy_consumed_dhw_kwh,
+                        data.energy_consumed_total_kwh,
+                    )
+                    self._last_lifetime_energy = (
+                        data.energy_consumed_ch_lifetime_kwh,
+                        data.energy_consumed_dhw_lifetime_kwh,
+                        data.energy_consumed_total_lifetime_kwh,
+                    )
+                except Exception as err:  # noqa: BLE001 - metering is optional
+                    _LOGGER.debug("Consumption report unavailable: %s", err)
+                    # Keep last known values on failure too (no flap to unknown).
+                    (
+                        data.energy_consumed_ch_kwh,
+                        data.energy_consumed_dhw_kwh,
+                        data.energy_consumed_total_kwh,
+                    ) = self._last_energy
+                    (
+                        data.energy_consumed_ch_lifetime_kwh,
+                        data.energy_consumed_dhw_lifetime_kwh,
+                        data.energy_consumed_total_lifetime_kwh,
+                    ) = self._last_lifetime_energy
+            else:
+                (
+                    data.energy_consumed_ch_kwh,
+                    data.energy_consumed_dhw_kwh,
+                    data.energy_consumed_total_kwh,
+                ) = self._last_energy
+                (
+                    data.energy_consumed_ch_lifetime_kwh,
+                    data.energy_consumed_dhw_lifetime_kwh,
+                    data.energy_consumed_total_lifetime_kwh,
+                ) = self._last_lifetime_energy
+            return data
         plant = raw.get("plantData") or {}
         zone = raw.get("zoneData") or {}
 
@@ -562,6 +889,315 @@ class RemoconClient:
             flow_temperature=float(flow) if flow is not None else None,
             has_room_sensor=bool(zone.get("hasRoomSensor", 0)),
         )
+
+    @staticmethod
+    def _menu_number(menu_items: dict[int, Any], menu_id: int) -> float | None:
+        item = menu_items.get(menu_id)
+        if not isinstance(item, dict):
+            return None
+        v = item.get("value")
+        if v is None or v == "":
+            return None
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return f if isfinite(f) else None
+
+    @classmethod
+    def _apply_menu_items(cls, data: RemoconData, menu_items: dict[int, Any]) -> None:
+        """Overlay numbered menuItems onto RemoconData (flat R2 diagnostics).
+
+        Live-verified on Aerotop MONO 15.2 ODU (2026-11-05):
+          340 HP mode (0 off, 1 standby, 3 heating, 9/17 defrost, 4 booster),
+          348 HP water flow temp (°C), 391 CH flow setpoint (°C),
+          341 outside air temp at the HP, 305 DHW storage temp, 119 signal %.
+        menuItem 349 is NOT used (raw sentinel 3276.0 on this gateway);
+        menuItem 337 (backup heater) returns EMPTY on this plant.
+        """
+        # 340: heat pump operating mode; 9/17 = defrost, 4/5 = booster heating
+        mode = cls._menu_number(menu_items, 340)
+        if mode is not None:
+            data.hp_mode = int(mode)
+            if int(mode) in (9, 17):
+                data.defrost_active = True
+            if int(mode) in (4, 5):
+                data.backup_heater_on = True
+        # 348: heat pump water (flow) temperature at the HP outlet,
+        # continuousRead=true -> the LIVE measured flow temperature on
+        # Aerotop MONO. The v2 HeatingFlowTemp dataItem lags (slow gateway
+        # refresh), so menuItem 348 wins when present.
+        data.hp_water_temperature = cls._menu_number(menu_items, 348)
+        live_flow = cls._menu_number(menu_items, 348)
+        if live_flow is not None:
+            data.flow_temperature = live_flow
+        # 391: CH flow setpoint (backup if ChFlowSetpointTemp missing)
+        flow_sp = cls._menu_number(menu_items, 391)
+        if flow_sp is not None and data.flow_setpoint_temperature is None:
+            data.flow_setpoint_temperature = flow_sp
+        # 305: DHW storage temperature (backup if dataItem missing)
+        # 341: outside air temperature at the heat pump
+        hp_outside = cls._menu_number(menu_items, 341)
+        if hp_outside is not None:
+            data.hp_outside_temp = hp_outside
+
+    @staticmethod
+    def _lifetime_kwh(
+        report: dict[tuple[int, int], list[float]], kind: int
+    ) -> Optional[float]:
+        """Reconstruct a cumulative (lifetime) EM20 kWh counter for one kind.
+
+        The report has no lifetime total, only windowed sequences
+        (live-verified on Aerotop MONO 2026-11-05):
+          p=4: completed months, the LAST entry being the previous month;
+          p=3: previous-month days followed by current-month days to date;
+          p=2: last 7 days (a tail of p=3); p=1: last 48 h (a tail of p=2).
+        So the lifetime total is sum(p4[:-1]) + sum(p3) — the last p4 month
+        bucket is replaced by p3's day-level data to avoid double counting.
+        Falls back to lower-resolution sequences on young gateways; None when
+        no day/month sequence exists at all.
+        """
+        months = report.get((kind, CONSUMPTION_PERIOD_MONTHS)) or []
+        month_days = report.get((kind, CONSUMPTION_PERIOD_MONTH_DAYS)) or []
+        days = report.get((kind, CONSUMPTION_PERIOD_DAYS)) or []
+        if month_days:
+            total = sum(months[:-1]) + sum(month_days)
+        elif months:
+            total = sum(months)
+        elif days:
+            total = sum(days)
+        else:
+            return None
+        return round(total, 4)
+
+    @staticmethod
+    def _dropped_prefix(old: list[float], new: list[float]) -> int:
+        """Rollover check for a windowed sequence (p=3 day list or p=4 month list).
+
+        Returns m >= 1 when `new` is exactly `old` minus its first m entries
+        (new entries may be appended at the end; overlapping values must match
+        exactly, no float tolerance). Returns 0 when the lists do not
+        prefix-match (factory reset, revised history, glitch).
+        """
+        # A longer sequence is append-only, and an identical sequence has not
+        # advanced. Neither is evidence that the window dropped a prefix. A
+        # same-day update can also change only the last bucket; when the prior
+        # buckets are unchanged, that is ambiguous with repeated-value rollover.
+        if len(new) > len(old) or new == old:
+            return 0
+        if len(new) == len(old) and len(old) > 1 and new[:-1] == old[:-1]:
+            return 0
+        for m in range(1, len(old)):
+            overlap = len(old) - m
+            if new[:overlap] == old[m:]:
+                return m
+        return 0
+
+    @staticmethod
+    def _p3_transition(old: list[float], new: list[float]) -> tuple[int, bool]:
+        """Return dropped p3 days and whether the two histories align.
+
+        A shift needs the complete old suffix and at least three stable
+        overlapping buckets. The old final bucket may be finalized upward at
+        the boundary; all earlier aligned values must still match exactly.
+        """
+        if not old or not new:
+            return 0, False
+        if old == new:
+            return 0, True
+        if len(new) > len(old) and new[: len(old)] == old:
+            return 0, True
+        if (
+            len(new) > len(old)
+            and len(old) >= 4
+            and new[: len(old) - 1] == old[:-1]
+            and new[len(old) - 1] >= old[-1]
+        ):
+            return 0, True
+        if (
+            len(new) == len(old)
+            and len(old) > 1
+            and old[:-1] == new[:-1]
+            and new[-1] >= old[-1]
+        ):
+            return 0, True
+        for dropped in range(1, len(old)):
+            overlap = len(old) - dropped
+            # Require the complete old suffix plus at least one new bucket.
+            # This keeps tail truncation from looking like a daily rollover.
+            if overlap < 3 or len(new) <= overlap:
+                continue
+            old_overlap = old[dropped:]
+            new_overlap = new[:overlap]
+            if new_overlap == old_overlap:
+                return dropped, True
+            # Only yesterday's aligned bucket may be finalized upward.
+            if (
+                overlap >= 4
+                and new_overlap[:-1] == old_overlap[:-1]
+                and new_overlap[-1] >= old_overlap[-1]
+            ):
+                return dropped, True
+        return 0, False
+
+    @classmethod
+    def _p4_advance(cls, old: list[float], new: list[float]) -> tuple[int, float]:
+        """Return dropped p4 months and value newly included in p4[:-1]."""
+        if not old or not new:
+            return 0, 0.0
+        dropped = cls._dropped_prefix(old, new)
+        if not dropped and new[: len(old)] != old:
+            return 0, 0.0
+        retained = len(old) - dropped
+        # A pure trim still represents a confirmed old-month drop, but does not
+        # promote the previous newest bucket into p4[:-1] yet.
+        if len(new) <= retained:
+            return dropped, 0.0
+        newly_included = round(sum(new[retained - 1 : -1]), 4)
+        return dropped, newly_included
+
+    @classmethod
+    def _resolve_lifetime(
+        cls,
+        value: Optional[float],
+        previous: Optional[float],
+        new_p3: list[float],
+        new_p4: list[float],
+        state: dict[str, Any],
+        label: str,
+    ) -> Optional[float]:
+        """Resolve one lifetime counter against the persisted max + rollover state.
+
+        The rollover base offset is applied to the raw value on every poll.
+        Before publishing, confirmed p3/p4 prefix drops are added to the base.
+        When p4 advances and p3 is continuous, the prior newest p4 month is
+        removed from the offset because p3 already represents that month. Publish
+        the adjusted total when it is at least the previous max; otherwise clamp
+        to the max and warn,
+        preserving Home Assistant's TOTAL_INCREASING contract. With no previous
+        max, do not infer rollover from persisted history.
+        """
+        if value is None:
+            return None
+        base = float(state.get("base") or 0.0)
+        adjusted = round(value + base, 4)
+        stored_p3 = state.get("p3") or []
+        stored_p4 = state.get("p4") or []
+        dropped_days, p3_continues = (
+            cls._p3_transition(stored_p3, new_p3)
+            if previous is not None else (0, False)
+        )
+        dropped_months, newly_included_months = (
+            cls._p4_advance(stored_p4, new_p4)
+            if previous is not None else (0, 0.0)
+        )
+        dropped_energy = (
+            sum(stored_p3[:dropped_days]) + sum(stored_p4[:dropped_months])
+        )
+        # p4 excludes its newest bucket from the lifetime sum. Once p4 advances,
+        # newly completed months enter p4[:-1] even though p3 may already cover
+        # them. Offset them only when p3 provides verified continuity.
+        duplicated_months = newly_included_months if p3_continues else 0.0
+        offset_change = round(dropped_energy - duplicated_months, 4)
+        if offset_change:
+            base = round(base + offset_change, 4)
+            state["base"] = base
+            _LOGGER.info(
+                "EM20 lifetime %s: p3/p4 rollover offset changed by %.4f kWh "
+                "(dropped %d day(s), %d month(s); p4 duplicate %.4f)",
+                label, offset_change, dropped_days, dropped_months, duplicated_months,
+            )
+            adjusted = round(base + value, 4)
+        if previous is None or adjusted >= previous:
+            return adjusted
+        return cls._clamp_lifetime(adjusted, previous, label)
+
+    @staticmethod
+    def _clamp_lifetime(
+        value: Optional[float], previous: Optional[float], label: str
+    ) -> Optional[float]:
+        """Keep TOTAL_INCREASING semantics: a reconstructed counter must never
+        decrease. On a gateway reset (value below the last known one) log a
+        warning and keep the last known value."""
+        if value is None:
+            return None
+        if previous is not None and value < previous:
+            _LOGGER.warning(
+                "EM20 lifetime %s dropped from %.4f to %.4f kWh (gateway reset?); "
+                "keeping the last known value to preserve TOTAL_INCREASING",
+                label, previous, value,
+            )
+            return previous
+        return value
+
+    @classmethod
+    def _apply_consumption(
+        cls,
+        data: RemoconData,
+        report: dict[tuple[int, int], list[float]],
+        prev_lifetime: tuple[Optional[float], Optional[float], Optional[float]] = (
+            None, None, None,
+        ),
+        rollover: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
+        """Store EM20 kWh values from the consumption report.
+
+        The 48 h fields are the sum over the last 48 h of 2-hour buckets
+        (windowed totals, unchanged). The *_lifetime_kwh fields reconstruct a
+        monotonic cumulative counter from the day/month sequences (see
+        _lifetime_kwh), clamped against the previously known value so a
+        gateway reset cannot decrease them. When `rollover` is given it is a
+        mutable per-kind state ({"ch"/"dhw": {"p3": [...], "p4": [...],
+        "base": ...}}) tracking the last p3 day list, the last p4 month list
+        and the rollover base offset; the last p3/p4 copies and base are
+        updated in place for the persistent store.
+        """
+        ch = report.get((CONSUMPTION_KIND_CH, CONSUMPTION_PERIOD_BUCKETS)) or []
+        dhw = report.get((CONSUMPTION_KIND_DHW, CONSUMPTION_PERIOD_BUCKETS)) or []
+        if ch:
+            data.energy_consumed_ch_kwh = round(sum(ch), 4)
+        if dhw:
+            data.energy_consumed_dhw_kwh = round(sum(dhw), 4)
+        if ch or dhw:
+            data.energy_consumed_total_kwh = round(sum(ch) + sum(dhw), 4)
+        ch_p3 = report.get((CONSUMPTION_KIND_CH, CONSUMPTION_PERIOD_MONTH_DAYS)) or []
+        dhw_p3 = report.get((CONSUMPTION_KIND_DHW, CONSUMPTION_PERIOD_MONTH_DAYS)) or []
+        ch_p4 = report.get((CONSUMPTION_KIND_CH, CONSUMPTION_PERIOD_MONTHS)) or []
+        dhw_p4 = report.get((CONSUMPTION_KIND_DHW, CONSUMPTION_PERIOD_MONTHS)) or []
+        ch_state: dict[str, Any] = {}
+        dhw_state: dict[str, Any] = {}
+        if rollover is not None:
+            ch_state = rollover.setdefault("ch", {"p3": [], "p4": [], "base": 0.0})
+            dhw_state = rollover.setdefault("dhw", {"p3": [], "p4": [], "base": 0.0})
+        ch_lt = cls._resolve_lifetime(
+            cls._lifetime_kwh(report, CONSUMPTION_KIND_CH),
+            prev_lifetime[0], ch_p3, ch_p4, ch_state, "CH total",
+        )
+        dhw_lt = cls._resolve_lifetime(
+            cls._lifetime_kwh(report, CONSUMPTION_KIND_DHW),
+            prev_lifetime[1], dhw_p3, dhw_p4, dhw_state, "DHW total",
+        )
+        if rollover is not None:
+            if ch_p3:
+                ch_state["p3"] = list(ch_p3)
+            if dhw_p3:
+                dhw_state["p3"] = list(dhw_p3)
+            if ch_p4:
+                ch_state["p4"] = list(ch_p4)
+            if dhw_p4:
+                dhw_state["p4"] = list(dhw_p4)
+        if ch_lt is not None:
+            data.energy_consumed_ch_lifetime_kwh = ch_lt
+        if dhw_lt is not None:
+            data.energy_consumed_dhw_lifetime_kwh = dhw_lt
+        if ch_lt is not None or dhw_lt is not None:
+            total_lt = cls._clamp_lifetime(
+                round((ch_lt or 0.0) + (dhw_lt or 0.0), 4),
+                prev_lifetime[2],
+                "total",
+            )
+            if total_lt is not None:
+                data.energy_consumed_total_lifetime_kwh = total_lt
 
     @staticmethod
     def _flat_data(items: dict[str, Any]) -> RemoconData:
@@ -681,9 +1317,57 @@ class RemoconClient:
                 if value("HeatingCircuitPressure") is not None
                 else None
             ),
+            # Measured flow temperature at the heat pump outlet. Live-verified on
+            # Aerotop MONO 15.2 ODU: menuItem 348 (T_13.8.1, continuousRead=true)
+            # is the truly live sensor; the v2 dataItem HeatingFlowTemp (zn=zone)
+            # is only refreshed by the gateway on a slow cadence and can lag.
+            # ChFlowTemp is tried as a fallback for other GALEVO plants.
+            # menuItem 349 is deliberately NOT used (raw sentinel 3276.0 here).
             flow_temperature=(
+                number("HeatingFlowTemp")
+                if value("HeatingFlowTemp") is not None
+                else (number("ChFlowTemp") if value("ChFlowTemp") is not None
+                      else (number("ChFlowSetpointTemp")
+                            if value("ChFlowSetpointTemp") is not None else None))
+            ),
+            flow_setpoint_temperature=(
                 number("ChFlowSetpointTemp")
                 if value("ChFlowSetpointTemp") is not None
+                else None
+            ),
+            return_temperature=(
+                number("ChReturnTemp")
+                if value("ChReturnTemp") is not None
+                else None
+            ),
+            power_w=(
+                number("HpElectricPower")
+                if value("HpElectricPower") is not None
+                else None
+            ),
+            compressor_freq_hz=(
+                number("HpCompressorFreq")
+                if value("HpCompressorFreq") is not None
+                else None
+            ),
+            dhw_heating_rod_on=(
+                _optional_bool(value("IsResistorOn"))
+                if value("IsResistorOn") is not None
+                else None
+            ),
+            defrost_active=(
+                _optional_bool(value("DefrostActive"))
+                if value("DefrostActive") is not None
+                else None
+            ),
+            dhw_request=(
+                _optional_bool(value("DhwHeatRequest"))
+                if value("DhwHeatRequest") is not None
+                else None
+            ),
+            heating_curve_offset=(
+                number("HeatingFlowOffset")
+                if value("HeatingFlowOffset") is not None
                 else None
             ),
             has_room_sensor=value("ZoneMeasuredTemp") is not None,
@@ -705,6 +1389,432 @@ class RemoconClient:
         if not isfinite(temperature):
             raise RemoconDataError(message)
         return temperature
+
+    # ------------------------------------------------------------------
+    # Weekly time programs (R2 PlantTimeProg) — HAR-verified read/write.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _time_prog_payload(prog_id: int) -> dict[str, Any]:
+        return {
+            "progId": prog_id,
+            "features": {**FLAT_FEATURES_PAYLOAD, "gatewayId": ""},
+            "filters": {
+                "timeProg": True,
+                "temperatures": True,
+                "automaticThermoregulation": True,
+            },
+            "useCache": False,
+        }
+
+    def get_time_prog(self, prog_id: int) -> dict[str, Any] | None:
+        """Read one weekly time program via R2 PlantTimeProg/GetData.
+
+        Returns the ``data`` dict (containing ``timeProg.weeklyPlan`` and
+        metadata such as ``allowedTemp``/``maxSwitches``), or None when the
+        gateway has no real program for this id.
+        """
+        if not self._flat_api:
+            raise RemoconDataError("Time programs require the flat R2 API")
+        payload = self._time_prog_payload(prog_id)
+        payload["features"]["gatewayId"] = self._gateway_id
+        response = self._request(
+            "POST",
+            f"/R2/PlantTimeProg/GetData/{self._gateway_id}?umsys=si",
+            api_variant="flat",
+            json=payload,
+        )
+        if not isinstance(response, dict) or not response.get("ok", True):
+            return None
+        data = response.get("data")
+        if not isinstance(data, dict):
+            return None
+        time_prog = data.get("timeProg")
+        if not isinstance(time_prog, dict):
+            return None
+        weekly = time_prog.get("weeklyPlan")
+        if not isinstance(weekly, dict) or not weekly.get("plans"):
+            return None
+        return data
+
+    def get_time_progs(self) -> dict[int, Any]:
+        """Read all relevant weekly programs; carry over the last good read
+        when a single program is temporarily unreadable."""
+        result: dict[int, Any] = dict(self._last_time_progs)
+        candidate_ids = (*TIME_PROG_HEATING_IDS, TIME_PROG_DHW_ID,
+                         *TIME_PROG_BUFFER_CANDIDATE_IDS)
+        for prog_id in candidate_ids:
+            try:
+                data = self.get_time_prog(prog_id)
+            except (RemoconConnectionError, RemoconDataError) as err:
+                _LOGGER.debug("Time program %s unreadable: %s", prog_id, err)
+                continue
+            if data is None:
+                result.pop(prog_id, None)
+                continue
+            # Reject placeholder plans (gateway answers those for progIds
+            # without a real program): every day carries a single slice.
+            weekly = data["timeProg"]["weeklyPlan"]
+            plans = weekly.get("plans") or []
+            day_slice_counts = [
+                len(_as_dict(d).get("slices") or [])
+                for p in plans for d in (_as_dict(p).get("days") or [])
+            ]
+            if (
+                prog_id in TIME_PROG_BUFFER_CANDIDATE_IDS
+                and day_slice_counts
+                and max(day_slice_counts) <= 1
+            ):
+                result.pop(prog_id, None)
+                continue
+            result[prog_id] = data
+        self._last_time_progs = result
+        return result
+
+    @staticmethod
+    def _minutes_to_str(minutes: int) -> str:
+        return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+    @staticmethod
+    def _str_to_minutes(value: Any) -> int:
+        text = str(value).strip()
+        parts = text.split(":")
+        if len(parts) != 2:
+            raise ValueError(f"Invalid time {value!r}, expected HH:MM")
+        hours, minutes = int(parts[0]), int(parts[1])
+        if not (0 <= hours <= 23 and 0 <= minutes <= 59):
+            raise ValueError(f"Invalid time {value!r}, expected HH:MM")
+        return hours * 60 + minutes
+
+    @staticmethod
+    def _merged_day_slices(weekly: dict[str, Any]) -> dict[int, list[dict[str, Any]]]:
+        """Merge each weekday's slices across ALL plan entries of a weeklyPlan.
+
+        The gateway may split one weekday over several entries of
+        ``weeklyPlan.plans``; extending (not overwriting) keeps every slice.
+        Each day's slices are sorted by their ``from`` minute so the read
+        and write paths can never disagree about a day's slices.
+        """
+        day_slices: dict[int, list[dict[str, Any]]] = {}
+        for plan in weekly.get("plans") or []:
+            for day_num, slices in iter_plan_days(plan):
+                day_slices.setdefault(day_num, []).extend(
+                    s for s in slices if isinstance(s, dict)
+                )
+        for slices in day_slices.values():
+            slices.sort(key=lambda s: _int_or(_as_dict(s).get("from"), 0))
+        return day_slices
+
+    def set_time_prog_slice(
+        self, prog_id: int, day: int, comfort_start: str, comfort_end: str
+    ) -> None:
+        """Replace one day's slices with a single comfort block, exactly like
+        the web UI: [{0: reduced}, {start: comfort}, {end: reduced}].
+
+        The whole weeklyPlan is rebuilt (days with identical slices grouped
+        into one plan entry) and POSTed to SetTimeProg, then read back.
+        """
+        if prog_id not in TIME_PROG_WRITABLE_IDS:
+            raise RemoconDataError(
+                f"Time program {prog_id} is not writable on this gateway"
+            )
+        if not (0 <= day <= 6):
+            raise RemoconDataError(f"Invalid day {day}, expected 0 (Sunday) - 6")
+        start = self._str_to_minutes(comfort_start)
+        end = self._str_to_minutes(comfort_end)
+        if start >= end:
+            raise RemoconDataError(
+                f"Comfort start ({comfort_start}) must be before end ({comfort_end})"
+            )
+
+        current = self.get_time_prog(prog_id)
+        if current is None:
+            raise RemoconDataError(f"Time program {prog_id} is not available")
+        time_prog = current["timeProg"]
+        weekly = time_prog["weeklyPlan"]
+        allowed_temp = weekly.get("allowedTemp") or [0, 1]
+        if 1 not in allowed_temp:
+            raise RemoconDataError("Gateway program has no comfort temperature level")
+        reduced_idx = allowed_temp.index(0) if 0 in allowed_temp else 0
+        comfort_idx = allowed_temp.index(1)
+        max_switches = _int_or(weekly.get("maxSwitches"), 6)
+        if max_switches <= 0:
+            # Live gateways report maxSwitches: 0 even though they accept
+            # writes; 0 must not be treated as "no switches allowed".
+            max_switches = 6
+        # 3 slices = 2 switches for a single comfort block; the web UI pads
+        # with a trailing reduced slice when maxSwitches allows more.
+        if 2 > max_switches:
+            raise RemoconDataError(
+                f"Program allows only {max_switches} switches per day"
+            )
+
+        new_slices = [
+            {"from": 0, "temp": reduced_idx},
+            {"from": start, "temp": comfort_idx},
+            {"from": end, "temp": reduced_idx},
+        ]
+        # Merge each day's slices across ALL plan entries (a weekday may be
+        # split over several entries) before replacing the target day, so
+        # unaffected days keep their full slice list.
+        day_slices = self._merged_day_slices(weekly)
+        day_slices[day] = new_slices
+        self._write_time_prog(prog_id, weekly, day_slices, day, new_slices)
+
+    def set_time_prog_day_blocks(
+        self, prog_id: int, day: int, blocks: list[tuple[str, str]]
+    ) -> None:
+        """Replace one day's slices with ALL given comfort blocks:
+        [{0: reduced}, {s1: comfort}, {e1: reduced}, {s2: comfort}, ...].
+
+        Unlike set_time_prog_slice (single block), the day's additional
+        blocks are preserved. ``blocks`` must be sorted, non-overlapping
+        (start before end) HH:MM pairs, and 2*len(blocks) switches must fit
+        into the program's maxSwitches. Only the target day changes; every
+        other day's merged slices are kept as-is.
+        """
+        if prog_id not in TIME_PROG_WRITABLE_IDS:
+            raise RemoconDataError(
+                f"Time program {prog_id} is not writable on this gateway"
+            )
+        if not (0 <= day <= 6):
+            raise RemoconDataError(f"Invalid day {day}, expected 0 (Sunday) - 6")
+        if not blocks:
+            raise RemoconDataError("At least one time block is required")
+        parsed: list[tuple[int, int]] = []
+        for start, end in blocks:
+            start_m = self._str_to_minutes(start)
+            end_m = self._str_to_minutes(end)
+            if start_m >= end_m:
+                raise RemoconDataError(
+                    f"Block start ({start}) must be before end ({end})"
+                )
+            parsed.append((start_m, end_m))
+        for (s1, e1), (s2, _) in zip(parsed, parsed[1:]):
+            if s2 < e1:
+                raise RemoconDataError(
+                    "Time blocks must be sorted and must not overlap"
+                )
+
+        current = self.get_time_prog(prog_id)
+        if current is None:
+            raise RemoconDataError(f"Time program {prog_id} is not available")
+        weekly = current["timeProg"]["weeklyPlan"]
+        allowed_temp = weekly.get("allowedTemp") or [0, 1]
+        if 1 not in allowed_temp:
+            raise RemoconDataError("Gateway program has no comfort temperature level")
+        reduced_idx = allowed_temp.index(0) if 0 in allowed_temp else 0
+        comfort_idx = allowed_temp.index(1)
+        max_switches = _int_or(weekly.get("maxSwitches"), 6)
+        if max_switches <= 0:
+            # Live gateways report maxSwitches: 0 even though they accept
+            # writes; 0 must not be treated as "no switches allowed".
+            max_switches = 6
+        if 2 * len(parsed) > max_switches:
+            raise RemoconDataError(
+                f"{len(parsed)} blocks need {2 * len(parsed)} switches, "
+                f"program allows {max_switches}"
+            )
+
+        new_slices = [{"from": 0, "temp": reduced_idx}]
+        for start_m, end_m in parsed:
+            new_slices.append({"from": start_m, "temp": comfort_idx})
+            new_slices.append({"from": end_m, "temp": reduced_idx})
+
+        day_slices = self._merged_day_slices(weekly)
+        day_slices[day] = new_slices
+        self._write_time_prog(prog_id, weekly, day_slices, day, new_slices)
+
+    def _write_time_prog(
+        self,
+        prog_id: int,
+        weekly: dict[str, Any],
+        day_slices: dict[int, list[dict[str, Any]]],
+        verify_day: int,
+        expected_slices: list[dict[str, Any]],
+    ) -> None:
+        """POST a rebuilt weeklyPlan and verify the target day by read-back.
+
+        ``day_slices`` maps weekdays to their slice lists; days with
+        identical slices are regrouped into one plan entry (web UI shape),
+        preserving the gateway's native flat/per-day plan shape.
+        """
+        allowed_temp = weekly.get("allowedTemp") or [0, 1]
+        reduced_idx = allowed_temp.index(0) if 0 in allowed_temp else 0
+        default_slices = [{"from": 0, "temp": reduced_idx}]
+        # Ensure every weekday has an entry, even if the gateway's plan
+        # omitted it (KeyError otherwise when regrouping).
+        for day_num in range(7):
+            day_slices.setdefault(day_num, default_slices)
+
+        # Regroup days with identical slices into plan entries (web UI shape).
+        groups: list[tuple[tuple, list[int]]] = []
+        for day_num in range(7):
+            slices = day_slices.get(day_num, default_slices)
+            key = tuple(
+                (_as_dict(s).get("from"), _as_dict(s).get("temp")) for s in slices
+            )
+            for group_key, days in groups:
+                if group_key == key:
+                    days.append(day_num)
+                    break
+            else:
+                groups.append((key, [day_num]))
+        # Preserve the gateway's native plan shape: flat plans use
+        # {"days": [ints], "slices": [...]} at plan level; only per-day-dict
+        # plans regroup identical days into per-day entries.
+        native_flat = any(
+            not isinstance(d, dict)
+            for p in weekly.get("plans") or []
+            for d in (_as_dict(p).get("days") or [])
+        )
+        if native_flat:
+            plans = [
+                {"days": days, "slices": day_slices[days[0]]}
+                for _, days in groups
+            ]
+        else:
+            plans = [
+                {"days": [{"day": d, "slices": day_slices[d]} for d in days]}
+                for _, days in groups
+            ]
+
+        payload = self._time_prog_payload(prog_id)
+        payload["features"]["gatewayId"] = self._gateway_id
+        payload["timeProg"] = {
+            "progId": prog_id,
+            "weeklyPlan": {**weekly, "plans": plans},
+        }
+        response = self._request(
+            "POST",
+            f"/R2/PlantTimeProg/SetTimeProg/{self._gateway_id}?umsys=si",
+            api_variant="flat",
+            json=payload,
+        )
+        if not isinstance(response, dict) or not response.get("ok", True):
+            message = response.get("message") if isinstance(response, dict) else None
+            raise RemoconDataError(message or "SetTimeProg rejected the write")
+
+        # Read-back verification against the merged slices of the target day.
+        want = [(_as_dict(s).get("from"), _as_dict(s).get("temp")) for s in expected_slices]
+        for attempt in range(3):
+            verified = self.get_time_prog(prog_id)
+            if verified is not None:
+                verified_weekly = _as_dict(verified["timeProg"]).get("weeklyPlan") or {}
+                got_slices = self._merged_day_slices(verified_weekly).get(verify_day, [])
+                got = [(_as_dict(s).get("from"), _as_dict(s).get("temp")) for s in got_slices]
+                if got == want:
+                    self._last_time_progs[prog_id] = verified
+                    return
+            time.sleep(1)
+        raise RemoconDataError(
+            f"Write to time program {prog_id} day {verify_day} could not be confirmed"
+        )
+
+    def set_time_prog_week(
+        self, prog_id: int, blocks: list[tuple[str, str]]
+    ) -> None:
+        """Apply the same comfort blocks to every day of the week.
+
+        ``blocks`` is a list of (start, end) HH:MM pairs (max
+        SCHEDULE_MAX_BLOCKS); each day becomes reduced/comfort/.../reduced.
+        """
+        if prog_id not in TIME_PROG_WRITABLE_IDS:
+            raise RemoconDataError(
+                f"Time program {prog_id} is not writable on this gateway"
+            )
+        if not blocks:
+            raise RemoconDataError("At least one time block is required")
+        if len(blocks) > SCHEDULE_MAX_BLOCKS:
+            raise RemoconDataError(
+                f"At most {SCHEDULE_MAX_BLOCKS} time blocks are supported"
+            )
+        parsed = []
+        for start, end in blocks:
+            start_m = self._str_to_minutes(start)
+            end_m = self._str_to_minutes(end)
+            if start_m >= end_m:
+                raise RemoconDataError(
+                    f"Block start ({start}) must be before end ({end})"
+                )
+            parsed.append((start_m, end_m))
+        parsed.sort()
+        for (s1, e1), (s2, _) in zip(parsed, parsed[1:]):
+            if s2 < e1:
+                raise RemoconDataError("Time blocks must not overlap")
+
+        current = self.get_time_prog(prog_id)
+        if current is None:
+            raise RemoconDataError(f"Time program {prog_id} is not available")
+        weekly = current["timeProg"]["weeklyPlan"]
+        allowed_temp = weekly.get("allowedTemp") or [0, 1]
+        if 1 not in allowed_temp:
+            raise RemoconDataError("Gateway program has no comfort temperature level")
+        reduced_idx = allowed_temp.index(0) if 0 in allowed_temp else 0
+        comfort_idx = allowed_temp.index(1)
+        max_switches = _int_or(weekly.get("maxSwitches"), 6)
+        if max_switches <= 0:
+            # Live gateways report maxSwitches: 0 even though they accept
+            # writes; 0 must not be treated as "no switches allowed".
+            max_switches = 6
+        if 2 * len(parsed) > max_switches:
+            raise RemoconDataError(
+                f"{len(parsed)} blocks need {2 * len(parsed)} switches, "
+                f"program allows {max_switches}"
+            )
+
+        new_slices = [{"from": 0, "temp": reduced_idx}]
+        for start_m, end_m in parsed:
+            new_slices.append({"from": start_m, "temp": comfort_idx})
+            new_slices.append({"from": end_m, "temp": reduced_idx})
+
+        day_slices = {day: new_slices for day in range(7)}
+        native_flat = any(
+            not isinstance(d, dict)
+            for p in weekly.get("plans") or []
+            for d in (_as_dict(p).get("days") or [])
+        )
+        if native_flat:
+            plans = [{"days": list(range(7)), "slices": new_slices}]
+        else:
+            plans = [{"days": [{"day": d, "slices": new_slices} for d in range(7)]}]
+
+        payload = self._time_prog_payload(prog_id)
+        payload["features"]["gatewayId"] = self._gateway_id
+        payload["timeProg"] = {
+            "progId": prog_id,
+            "weeklyPlan": {**weekly, "plans": plans},
+        }
+        response = self._request(
+            "POST",
+            f"/R2/PlantTimeProg/SetTimeProg/{self._gateway_id}?umsys=si",
+            api_variant="flat",
+            json=payload,
+        )
+        if not isinstance(response, dict) or not response.get("ok", True):
+            message = response.get("message") if isinstance(response, dict) else None
+            raise RemoconDataError(message or "SetTimeProg rejected the write")
+
+        for attempt in range(3):
+            verified = self.get_time_prog(prog_id)
+            if verified is not None:
+                want = [(s["from"], s["temp"]) for s in new_slices]
+                seen_days: set[int] = set()
+                ok = True
+                for plan in _as_dict(verified["timeProg"]["weeklyPlan"]).get("plans") or []:
+                    for day_num, slices in iter_plan_days(plan):
+                        seen_days.add(day_num)
+                        got = [(_as_dict(s).get("from"), _as_dict(s).get("temp"))
+                               for s in slices]
+                        if got != want:
+                            ok = False
+                if ok and seen_days == set(range(7)):
+                    self._last_time_progs[prog_id] = verified
+                    return
+            time.sleep(1)
+        raise RemoconDataError(
+            f"Write to time program {prog_id} could not be confirmed"
+        )
 
     def set_zone_temperatures(
         self, comfort: float | None = None, reduced: float | None = None
