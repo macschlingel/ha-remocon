@@ -115,7 +115,10 @@ class ElcoRemoconCoordinator(DataUpdateCoordinator[RemoconData]):
             )
         if merged != stored:
             self._stored_lifetime = merged
-            self._lifetime_store.async_delay_save(merged)
+            # HA's Store.async_delay_save expects a callable evaluated at write
+            # time; passing the dict itself would raise TypeError on the delayed
+            # write and silently persist nothing.
+            self._lifetime_store.async_delay_save(lambda: merged)
 
     async def _async_update_data(self) -> RemoconData:
         """Fetch data from the Remocon-Net cloud API."""

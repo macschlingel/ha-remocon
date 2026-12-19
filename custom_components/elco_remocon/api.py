@@ -991,20 +991,26 @@ class RemoconClient:
     ) -> Optional[float]:
         """Resolve one lifetime counter against the persisted max + rollover state.
 
-        Case 1: value >= max -> publish value. Case 2: confirmed month-list
-        rollover (stored p4 minus its first m entries) -> add the dropped
-        months to the base offset and publish base + value. Case 3: anything
-        else -> freeze at max with a warning (never publish a decrease).
-        With nothing stored this is identical to the plain clamp.
+        The rollover base offset is applied to the raw value BEFORE any
+        comparison, on every poll: adjusted = value + base (base defaults
+        to 0.0). Case 1: adjusted >= max -> publish adjusted (normal growth,
+        post-rollover growth, and the rollover poll itself when the drop is
+        absorbed). Case 2: confirmed month-list rollover (stored p4 minus its
+        first m entries) -> add the dropped months to the base offset and
+        publish base + value. Case 3: anything else -> freeze at max with a
+        warning (never publish a decrease). With nothing stored base is 0,
+        so this is identical to the plain clamp.
         """
         if value is None:
             return None
-        if previous is None or value >= previous:
-            return value
+        base = float(state.get("base") or 0.0)
+        adjusted = round(value + base, 4)
+        if previous is None or adjusted >= previous:
+            return adjusted
         stored_p4 = state.get("p4") or []
         dropped = cls._dropped_months(stored_p4, new_p4) if stored_p4 and new_p4 else 0
         if dropped:
-            base = round(state.get("base", 0.0) + sum(stored_p4[:dropped]), 4)
+            base = round(base + sum(stored_p4[:dropped]), 4)
             state["base"] = base
             _LOGGER.info(
                 "EM20 lifetime %s: month-list rollover, %d month(s) dropped "
@@ -1012,7 +1018,7 @@ class RemoconClient:
                 label, dropped, sum(stored_p4[:dropped]),
             )
             return round(base + value, 4)
-        return cls._clamp_lifetime(value, previous, label)
+        return cls._clamp_lifetime(adjusted, previous, label)
 
     @staticmethod
     def _clamp_lifetime(

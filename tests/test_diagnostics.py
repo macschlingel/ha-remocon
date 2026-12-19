@@ -899,7 +899,11 @@ def test_lifetime_fresh_install_decrease_passes_through():
 
 
 class _FakeStore:
-    """In-memory stand-in for homeassistant.helpers.storage.Store."""
+    """In-memory stand-in for homeassistant.helpers.storage.Store.
+
+    Like the real HA Store, async_delay_save takes a callable that is
+    evaluated at write time; a non-callable argument is a bug.
+    """
 
     def __init__(self, data=None):
         self._data = data
@@ -908,8 +912,9 @@ class _FakeStore:
     async def async_load(self):
         return self._data
 
-    def async_delay_save(self, data):
-        self.saved = data
+    def async_delay_save(self, data_func):
+        assert callable(data_func), "async_delay_save expects a callable"
+        self.saved = data_func()
 
 
 def _bare_coordinator(client, store):
@@ -1123,8 +1128,9 @@ def test_lifetime_store_via_make_lifetime_store_real_ha_import(monkeypatch):
         async def async_load(self):
             return self._data
 
-        def async_delay_save(self, data):
-            self.saved = data
+        def async_delay_save(self, data_func):
+            assert callable(data_func), "async_delay_save expects a callable"
+            self.saved = data_func()
 
     # simulate the real-HA import succeeding (tests stub it away as None)
     monkeypatch.setattr(coord_mod, "Store", RealishStore)
@@ -1199,3 +1205,99 @@ def test_persist_failure_does_not_fail_coordinator_update():
     with patch.object(client, "_request", side_effect=fake_request):
         data = asyncio.run(coord._async_update_data())
     assert data.energy_consumed_total_lifetime_kwh is not None
+
+
+def test_lifetime_rollover_base_applies_on_later_polls_and_after_restart(caplog):
+    """The rollover base offset must be applied to the raw value BEFORE every
+    comparison. Previously the poll after a rollover compared the RAW value
+    against the published max and froze with a "gateway reset?" warning.
+    A restart seeded from the persisted store must continue from base+raw."""
+    p4_before = [100.0] * 23
+    rollover = {"ch": {"p4": list(p4_before), "base": 0.0}}
+    report_a = _rollover_report(p4_before, [10.0] * 30)
+    data_a = RemoconData()
+    RemoconClient._apply_consumption(data_a, report_a, (None, None, None), rollover)
+    prev = data_a.energy_consumed_ch_lifetime_kwh  # 22*100 + 300 = 2500.0
+    assert prev == 2500.0
+
+    # poll A: rollover — 12 months drop off p=4, one new month appended
+    p4_rollover = [100.0] * 11 + [120.0]
+    report_b = _rollover_report(p4_rollover, [11.0] * 31)
+    data_b = RemoconData()
+    RemoconClient._apply_consumption(data_b, report_b, (prev, None, None), rollover)
+    raw_b = round(sum(p4_rollover[:-1]) + sum([11.0] * 31), 4)  # 1100 + 341 = 1441.0
+    assert raw_b < prev
+    assert rollover["ch"]["base"] == 1200.0  # 12 dropped months x 100 kWh
+    pub_b = data_b.energy_consumed_ch_lifetime_kwh
+    assert pub_b == round(1200.0 + raw_b, 4) == 2641.0
+
+    # poll B: same p4, day buckets grow -> published increases by exactly the
+    # raw delta (base+raw), no freeze, no warning
+    report_c = _rollover_report(p4_rollover, [12.0] * 31)
+    data_c = RemoconData()
+    with caplog.at_level(logging.WARNING):
+        RemoconClient._apply_consumption(data_c, report_c, (pub_b, None, None), rollover)
+    raw_c = round(sum(p4_rollover[:-1]) + sum([12.0] * 31), 4)  # 1100 + 372 = 1472.0
+    pub_c = data_c.energy_consumed_ch_lifetime_kwh
+    assert pub_c == round(1200.0 + raw_c, 4) == 2672.0
+    assert pub_c == round(pub_b + (raw_c - raw_b), 4)
+    assert "gateway reset?" not in caplog.text
+
+    # simulated restart: fresh client seeded via set_persisted_lifetime with
+    # the coordinator persist shape -> poll C continues from base+raw
+    store_dict = {
+        "ch": {"max": pub_c, "p4": list(p4_rollover), "base": rollover["ch"]["base"]},
+        "dhw": {"max": 0.0, "p4": [], "base": 0.0},
+        "total": {"max": pub_c, "base": rollover["ch"]["base"]},
+    }
+    client = make_client()
+    client.set_persisted_lifetime(store_dict)
+    assert client.last_lifetime_energy[0] == pub_c
+    report_d = _rollover_report(p4_rollover, [13.0] * 31)
+    data_d = RemoconData()
+    with caplog.at_level(logging.WARNING):
+        RemoconClient._apply_consumption(
+            data_d, report_d, client.last_lifetime_energy, client.lifetime_rollover
+        )
+    raw_d = round(sum(p4_rollover[:-1]) + sum([13.0] * 31), 4)  # 1100 + 403 = 1503.0
+    pub_d = data_d.energy_consumed_ch_lifetime_kwh
+    assert pub_d == round(1200.0 + raw_d, 4) == 2703.0
+    assert pub_d > pub_c  # never decreases across the restart
+    assert "gateway reset?" not in caplog.text
+
+
+def test_persist_lifetime_passes_callable_to_store():
+    """Regression: HA's Store.async_delay_save(data_func, delay) stores the
+    callable and calls it at write time. Passing the merged dict raised
+    TypeError ('dict' object is not callable) in real HA, so nothing was
+    ever persisted while the dict-accepting test stub stayed green."""
+
+    class StrictStore:
+        def __init__(self):
+            self.saved = None
+            self.saw_callable = False
+
+        async def async_load(self):
+            return None
+
+        def async_delay_save(self, data_func):
+            assert callable(data_func), "async_delay_save expects a callable"
+            self.saw_callable = True
+            self.saved = data_func()
+
+    client = make_client()
+    client._last_lifetime_energy = (1000.0, 500.0, 1500.0)
+    client._lifetime_rollover = {
+        "ch": {"p4": [100.0, 200.0], "base": 300.0},
+        "dhw": {"p4": [50.0], "base": 0.0},
+    }
+    store = StrictStore()
+    coord = _bare_coordinator(client, store)
+    asyncio.run(coord.async_persist_lifetime())
+
+    assert store.saw_callable
+    assert store.saved == {
+        "ch": {"max": 1000.0, "p4": [100.0, 200.0], "base": 300.0},
+        "dhw": {"max": 500.0, "p4": [50.0]},
+        "total": {"max": 1500.0, "base": 300.0},
+    }
