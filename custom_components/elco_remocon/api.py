@@ -979,8 +979,17 @@ class RemoconClient:
         exactly, no float tolerance). Returns 0 when the lists do not
         prefix-match (factory reset, revised history, glitch).
         """
+        # A longer sequence is append-only, and an identical sequence has not
+        # advanced. Neither is evidence that the window dropped a prefix. A
+        # same-day update can also change only the last bucket; when the prior
+        # buckets are unchanged, that is ambiguous with repeated-value rollover.
+        if len(new) > len(old) or new == old:
+            return 0
+        if len(new) == len(old) and len(old) > 1 and new[:-1] == old[:-1]:
+            return 0
         for m in range(1, len(old)):
-            if new[: len(old) - m] == old[m:]:
+            overlap = len(old) - m
+            if new[:overlap] == old[m:]:
                 return m
         return 0
 
@@ -996,32 +1005,26 @@ class RemoconClient:
     ) -> Optional[float]:
         """Resolve one lifetime counter against the persisted max + rollover state.
 
-        The rollover base offset is applied to the raw value BEFORE any
-        comparison, on every poll: adjusted = value + base (base defaults
-        to 0.0). Case 1: adjusted >= max -> publish adjusted (normal growth,
-        post-rollover growth, and the rollover poll itself when the drop is
-        absorbed). Case 2: confirmed windowed-sequence rollover — the stored
-        p3 day list and/or p4 month list minus its first m entries — -> add
-        the dropped days/months to the base offset and publish base + value.
-        A daily p3 rollover is NOT a reset: the dropped day is still counted
-        in p4's last (previous-month) bucket, so it must move into the base.
-        Case 3: neither list prefix-matches (true reset/glitch) -> freeze at
-        max with a warning (never publish a decrease). With nothing stored
-        base is 0, so this is identical to the plain clamp.
+        The rollover base offset is applied to the raw value on every poll.
+        Before publishing, confirmed p3/p4 prefix drops are added to the base,
+        including when the raw total has risen. Publish the adjusted total when
+        it is at least the previous max; otherwise clamp to the max and warn,
+        preserving Home Assistant's TOTAL_INCREASING contract. With no previous
+        max, do not infer rollover from persisted history.
         """
         if value is None:
             return None
         base = float(state.get("base") or 0.0)
         adjusted = round(value + base, 4)
-        if previous is None or adjusted >= previous:
-            return adjusted
         stored_p3 = state.get("p3") or []
         stored_p4 = state.get("p4") or []
         dropped_days = (
-            cls._dropped_prefix(stored_p3, new_p3) if stored_p3 and new_p3 else 0
+            cls._dropped_prefix(stored_p3, new_p3)
+            if previous is not None and stored_p3 and new_p3 else 0
         )
         dropped_months = (
-            cls._dropped_prefix(stored_p4, new_p4) if stored_p4 and new_p4 else 0
+            cls._dropped_prefix(stored_p4, new_p4)
+            if previous is not None and stored_p4 and new_p4 else 0
         )
         if dropped_days or dropped_months:
             absorbed = round(
@@ -1034,7 +1037,9 @@ class RemoconClient:
                 "dropped (%.4f kWh) added to the base offset",
                 label, dropped_days, dropped_months, absorbed,
             )
-            return round(base + value, 4)
+            adjusted = round(base + value, 4)
+        if previous is None or adjusted >= previous:
+            return adjusted
         return cls._clamp_lifetime(adjusted, previous, label)
 
     @staticmethod

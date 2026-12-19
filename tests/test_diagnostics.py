@@ -827,9 +827,10 @@ def test_lifetime_rollover_after_restart_with_seeded_client():
     )
     assert data.energy_consumed_ch_lifetime_kwh == 1372.0  # 500 base + 872 raw
     assert client.lifetime_rollover["ch"]["base"] == 500.0
-    # dhw: one 100 kWh month dropped -> base 100, published 100 + (100 + 240)
-    assert data.energy_consumed_dhw_lifetime_kwh == 440.0
-    assert data.energy_consumed_total_lifetime_kwh == round(1372.0 + 440.0, 4)
+    # DHW rolls over, but base + reconstruction is still below the prior max;
+    # TOTAL_INCREASING clamps it to 500.
+    assert data.energy_consumed_dhw_lifetime_kwh == 500.0
+    assert data.energy_consumed_total_lifetime_kwh == round(1372.0 + 500.0, 4)
 
 
 def test_lifetime_full_year_rollover_drop():
@@ -1333,7 +1334,7 @@ def test_lifetime_polls_after_p3_rollover_keep_increasing(caplog):
     assert pub_c == round(40.0 + raw_c, 4) == 1204.0
     assert pub_c > pub_b
 
-    # poll D: same rollover, today accumulates 25 kWh -> fast path, +21 kWh
+    # poll D: another day rolls off; add its 10 kWh and today's 25 kWh.
     p3_d = p3_c[1:] + [25.0]
     data_d = RemoconData()
     with caplog.at_level(logging.WARNING):
@@ -1342,9 +1343,23 @@ def test_lifetime_polls_after_p3_rollover_keep_increasing(caplog):
         )
     raw_d = round(sum(p4[:-1]) + sum(p3_d), 4)  # 700 + 479 = 1179.0
     pub_d = data_d.energy_consumed_ch_lifetime_kwh
-    assert pub_d == round(40.0 + raw_d, 4) == 1219.0
+    assert rollover["ch"]["base"] == 50.0
+    assert pub_d == round(50.0 + raw_d, 4) == 1229.0
     assert pub_d > pub_c
     assert "gateway reset?" not in caplog.text
+
+    # Same-day partial p3 update with repeated buckets: unchanged prior days
+    # must not look like a dropped prefix when only today's value grows.
+    partial_state = {
+        "ch": {"p3": [10.0] * 48, "p4": list(p4), "base": 0.0}
+    }
+    partial_report = _rollover_report(p4, [10.0] * 47 + [15.0])
+    partial_data = RemoconData()
+    RemoconClient._apply_consumption(
+        partial_data, partial_report, (1180.0, None, None), partial_state
+    )
+    assert partial_data.energy_consumed_ch_lifetime_kwh == 1185.0
+    assert partial_state["ch"]["base"] == 0.0
 
 
 def test_lifetime_p3_rollover_after_restart_with_seeded_client():
