@@ -349,8 +349,9 @@ class RemoconClient:
         self._last_lifetime_energy: tuple[Optional[float], Optional[float], Optional[float]] = (
             None, None, None,
         )
-        # Per-kind month-list rollover bookkeeping {"ch"/"dhw": {"p4": [...],
-        # "base": kWh offset}}; seeded from the persisted store on HA restart.
+        # Per-kind day/month-list rollover bookkeeping {"ch"/"dhw": {"p3": [...],
+        # "p4": [...], "base": kWh offset}}; seeded from the persisted store on
+        # HA restart.
         self._lifetime_rollover: dict[str, dict[str, Any]] = {}
         if persisted_lifetime is not None:
             self.set_persisted_lifetime(persisted_lifetime)
@@ -358,8 +359,10 @@ class RemoconClient:
     def set_persisted_lifetime(self, persisted: dict[str, Any]) -> None:
         """Seed the lifetime clamp and rollover state from the persisted store.
 
-        `persisted` is the v1 store shape {"ch"/"dhw": {"max", "p4", "base"},
-        "total": {"max", "base"}}; missing keys seed as None/empty.
+        `persisted` is the v1 store shape {"ch"/"dhw": {"max", "p3", "p4",
+        "base"}, "total": {"max", "base"}}; missing keys seed as None/empty
+        (stores written before the p3 day list was tracked simply start
+        tracking it from the next poll, base unchanged).
         """
         self._last_lifetime_energy = (
             _persisted_max(persisted.get("ch")),
@@ -372,6 +375,7 @@ class RemoconClient:
             if not isinstance(entry, dict):
                 continue
             self._lifetime_rollover[key] = {
+                "p3": [float(v) for v in entry.get("p3") or []],
                 "p4": [float(v) for v in entry.get("p4") or []],
                 "base": float(entry.get("base") or 0.0),
             }
@@ -383,7 +387,7 @@ class RemoconClient:
 
     @property
     def lifetime_rollover(self) -> dict[str, dict[str, Any]]:
-        """Per-kind rollover state (last p4 month list + base offset)."""
+        """Per-kind rollover state (last p3 day list, p4 month list + base offset)."""
         return self._lifetime_rollover
 
     @property
@@ -967,11 +971,11 @@ class RemoconClient:
         return round(total, 4)
 
     @staticmethod
-    def _dropped_months(old: list[float], new: list[float]) -> int:
-        """Rollover check for the p=4 completed-months list.
+    def _dropped_prefix(old: list[float], new: list[float]) -> int:
+        """Rollover check for a windowed sequence (p=3 day list or p=4 month list).
 
         Returns m >= 1 when `new` is exactly `old` minus its first m entries
-        (new months may be appended at the end; overlapping values must match
+        (new entries may be appended at the end; overlapping values must match
         exactly, no float tolerance). Returns 0 when the lists do not
         prefix-match (factory reset, revised history, glitch).
         """
@@ -985,6 +989,7 @@ class RemoconClient:
         cls,
         value: Optional[float],
         previous: Optional[float],
+        new_p3: list[float],
         new_p4: list[float],
         state: dict[str, Any],
         label: str,
@@ -995,11 +1000,14 @@ class RemoconClient:
         comparison, on every poll: adjusted = value + base (base defaults
         to 0.0). Case 1: adjusted >= max -> publish adjusted (normal growth,
         post-rollover growth, and the rollover poll itself when the drop is
-        absorbed). Case 2: confirmed month-list rollover (stored p4 minus its
-        first m entries) -> add the dropped months to the base offset and
-        publish base + value. Case 3: anything else -> freeze at max with a
-        warning (never publish a decrease). With nothing stored base is 0,
-        so this is identical to the plain clamp.
+        absorbed). Case 2: confirmed windowed-sequence rollover — the stored
+        p3 day list and/or p4 month list minus its first m entries — -> add
+        the dropped days/months to the base offset and publish base + value.
+        A daily p3 rollover is NOT a reset: the dropped day is still counted
+        in p4's last (previous-month) bucket, so it must move into the base.
+        Case 3: neither list prefix-matches (true reset/glitch) -> freeze at
+        max with a warning (never publish a decrease). With nothing stored
+        base is 0, so this is identical to the plain clamp.
         """
         if value is None:
             return None
@@ -1007,15 +1015,24 @@ class RemoconClient:
         adjusted = round(value + base, 4)
         if previous is None or adjusted >= previous:
             return adjusted
+        stored_p3 = state.get("p3") or []
         stored_p4 = state.get("p4") or []
-        dropped = cls._dropped_months(stored_p4, new_p4) if stored_p4 and new_p4 else 0
-        if dropped:
-            base = round(base + sum(stored_p4[:dropped]), 4)
+        dropped_days = (
+            cls._dropped_prefix(stored_p3, new_p3) if stored_p3 and new_p3 else 0
+        )
+        dropped_months = (
+            cls._dropped_prefix(stored_p4, new_p4) if stored_p4 and new_p4 else 0
+        )
+        if dropped_days or dropped_months:
+            absorbed = round(
+                sum(stored_p3[:dropped_days]) + sum(stored_p4[:dropped_months]), 4
+            )
+            base = round(base + absorbed, 4)
             state["base"] = base
             _LOGGER.info(
-                "EM20 lifetime %s: month-list rollover, %d month(s) dropped "
-                "(%.4f kWh) added to the base offset",
-                label, dropped, sum(stored_p4[:dropped]),
+                "EM20 lifetime %s: day/month-list rollover, %d day(s) + %d month(s) "
+                "dropped (%.4f kWh) added to the base offset",
+                label, dropped_days, dropped_months, absorbed,
             )
             return round(base + value, 4)
         return cls._clamp_lifetime(adjusted, previous, label)
@@ -1055,9 +1072,10 @@ class RemoconClient:
         monotonic cumulative counter from the day/month sequences (see
         _lifetime_kwh), clamped against the previously known value so a
         gateway reset cannot decrease them. When `rollover` is given it is a
-        mutable per-kind state ({"ch"/"dhw": {"p4": [...], "base": ...}})
-        tracking the last p4 month list and the rollover base offset; the
-        last p4 copy and base are updated in place for the persistent store.
+        mutable per-kind state ({"ch"/"dhw": {"p3": [...], "p4": [...],
+        "base": ...}}) tracking the last p3 day list, the last p4 month list
+        and the rollover base offset; the last p3/p4 copies and base are
+        updated in place for the persistent store.
         """
         ch = report.get((CONSUMPTION_KIND_CH, CONSUMPTION_PERIOD_BUCKETS)) or []
         dhw = report.get((CONSUMPTION_KIND_DHW, CONSUMPTION_PERIOD_BUCKETS)) or []
@@ -1067,22 +1085,28 @@ class RemoconClient:
             data.energy_consumed_dhw_kwh = round(sum(dhw), 4)
         if ch or dhw:
             data.energy_consumed_total_kwh = round(sum(ch) + sum(dhw), 4)
+        ch_p3 = report.get((CONSUMPTION_KIND_CH, CONSUMPTION_PERIOD_MONTH_DAYS)) or []
+        dhw_p3 = report.get((CONSUMPTION_KIND_DHW, CONSUMPTION_PERIOD_MONTH_DAYS)) or []
         ch_p4 = report.get((CONSUMPTION_KIND_CH, CONSUMPTION_PERIOD_MONTHS)) or []
         dhw_p4 = report.get((CONSUMPTION_KIND_DHW, CONSUMPTION_PERIOD_MONTHS)) or []
         ch_state: dict[str, Any] = {}
         dhw_state: dict[str, Any] = {}
         if rollover is not None:
-            ch_state = rollover.setdefault("ch", {"p4": [], "base": 0.0})
-            dhw_state = rollover.setdefault("dhw", {"p4": [], "base": 0.0})
+            ch_state = rollover.setdefault("ch", {"p3": [], "p4": [], "base": 0.0})
+            dhw_state = rollover.setdefault("dhw", {"p3": [], "p4": [], "base": 0.0})
         ch_lt = cls._resolve_lifetime(
             cls._lifetime_kwh(report, CONSUMPTION_KIND_CH),
-            prev_lifetime[0], ch_p4, ch_state, "CH total",
+            prev_lifetime[0], ch_p3, ch_p4, ch_state, "CH total",
         )
         dhw_lt = cls._resolve_lifetime(
             cls._lifetime_kwh(report, CONSUMPTION_KIND_DHW),
-            prev_lifetime[1], dhw_p4, dhw_state, "DHW total",
+            prev_lifetime[1], dhw_p3, dhw_p4, dhw_state, "DHW total",
         )
         if rollover is not None:
+            if ch_p3:
+                ch_state["p3"] = list(ch_p3)
+            if dhw_p3:
+                dhw_state["p3"] = list(dhw_p3)
             if ch_p4:
                 ch_state["p4"] = list(ch_p4)
             if dhw_p4:

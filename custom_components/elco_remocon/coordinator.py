@@ -72,8 +72,8 @@ class ElcoRemoconCoordinator(DataUpdateCoordinator[RemoconData]):
 
         Called before the first refresh so that, after an HA restart, the
         reconstructed *_lifetime counters still clamp against the disk-backed
-        max and a gateway month-list (p=4) rollover is detected against the
-        stored month list instead of publishing a decrease.
+        max and a gateway day/month-list (p=3/p=4) rollover is detected
+        against the stored lists instead of publishing a decrease.
         """
         data = await self._lifetime_store.async_load()
         if data:
@@ -83,11 +83,11 @@ class ElcoRemoconCoordinator(DataUpdateCoordinator[RemoconData]):
     async def async_persist_lifetime(self) -> None:
         """Merge the current lifetime values into the persisted store.
 
-        Stored shape v1: {"ch"/"dhw": {"max", "p4", "base"}, "total": {"max",
-        "base"}}. Maxima merge with max() against the stored values; the p4
-        copy and rollover base offset are written together with the max in
-        one debounced save so a restart between rollover and save cannot
-        reintroduce the drop.
+        Stored shape v1: {"ch"/"dhw": {"max", "p3", "p4", "base"}, "total":
+        {"max", "base"}}. Maxima merge with max() against the stored values;
+        the p3 day-list copy, the p4 month-list copy and the rollover base
+        offset are written together with the max in one debounced save so a
+        restart between rollover and save cannot reintroduce the drop.
         """
         current = self.client.last_lifetime_energy
         rollover = self.client.lifetime_rollover
@@ -105,6 +105,8 @@ class ElcoRemoconCoordinator(DataUpdateCoordinator[RemoconData]):
             if key not in merged:
                 continue
             state = rollover.get(key) or {}
+            if state.get("p3"):
+                merged[key]["p3"] = list(state["p3"])
             if state.get("p4"):
                 merged[key]["p4"] = list(state["p4"])
             if state.get("base"):

@@ -1266,6 +1266,161 @@ def test_lifetime_rollover_base_applies_on_later_polls_and_after_restart(caplog)
     assert "gateway reset?" not in caplog.text
 
 
+def test_lifetime_daily_p3_rollover_adds_dropped_day_to_base():
+    """p=3 is a rolling 48-day window: every new day the oldest day drops out
+    and the current (partial) day is appended, so the raw reconstruction
+    sum(p4[:-1]) + sum(p3) DECREASES by (dropped day - today's partial). That
+    is NOT a gateway reset — the dropped day is still fully counted inside
+    p4's last (previous-month) bucket. The dropped day must move into the
+    base offset so the published counter keeps increasing."""
+    p4 = [500.0, 200.0, 300.0]
+    p3_a = [30.0] + [10.0] * 47  # 48 day buckets; today's partial = 10.0
+    rollover = {"ch": {"p3": list(p3_a), "p4": list(p4), "base": 0.0}}
+    report_a = _rollover_report(p4, p3_a)
+    data_a = RemoconData()
+    RemoconClient._apply_consumption(data_a, report_a, (None, None, None), rollover)
+    prev = data_a.energy_consumed_ch_lifetime_kwh  # 700 + 500 = 1200.0
+    assert prev == 1200.0
+
+    # next day: the oldest day (30 kWh) drops off, today's partial is 2 kWh
+    p3_b = p3_a[1:] + [2.0]
+    report_b = _rollover_report(p4, p3_b)
+    data_b = RemoconData()
+    RemoconClient._apply_consumption(data_b, report_b, (prev, None, None), rollover)
+    raw_b = round(sum(p4[:-1]) + sum(p3_b), 4)  # 700 + 472 = 1172.0 < 1200.0
+    assert raw_b < prev
+    # base absorbs exactly the dropped day; published grows by the 2 kWh partial
+    assert rollover["ch"]["base"] == 30.0
+    assert data_b.energy_consumed_ch_lifetime_kwh == round(30.0 + raw_b, 4) == 1202.0
+    assert data_b.energy_consumed_ch_lifetime_kwh > prev
+    assert rollover["ch"]["p3"] == p3_b
+
+
+def test_lifetime_polls_after_p3_rollover_keep_increasing(caplog):
+    """Regression for the permanent freeze since 2026-12-19: after a daily
+    p3 rollover the following polls must keep increasing. Previously p4 did
+    not prefix-match on a day rollover, so the counter froze at the previous
+    value forever (HA energy dashboard: "Nicht erfasster Verbrauch")."""
+    p4 = [500.0, 200.0, 300.0]
+    p3_a = [30.0] + [10.0] * 47
+    rollover = {"ch": {"p3": list(p3_a), "p4": list(p4), "base": 0.0}}
+    data_a = RemoconData()
+    RemoconClient._apply_consumption(
+        data_a, _rollover_report(p4, p3_a), (None, None, None), rollover
+    )
+    prev = data_a.energy_consumed_ch_lifetime_kwh  # 1200.0
+
+    p3_b = p3_a[1:] + [2.0]  # drop 30, append 2 -> base 30, published 1202
+    data_b = RemoconData()
+    RemoconClient._apply_consumption(
+        data_b, _rollover_report(p4, p3_b), (prev, None, None), rollover
+    )
+    pub_b = data_b.energy_consumed_ch_lifetime_kwh
+    assert pub_b == 1202.0
+
+    # poll C: another 10 kWh day drops, today's partial is only 2 kWh -> the
+    # raw value drops again, resolved by a second p3 rollover (base 30+10)
+    p3_c = p3_b[1:] + [2.0]
+    data_c = RemoconData()
+    with caplog.at_level(logging.WARNING):
+        RemoconClient._apply_consumption(
+            data_c, _rollover_report(p4, p3_c), (pub_b, None, None), rollover
+        )
+    raw_c = round(sum(p4[:-1]) + sum(p3_c), 4)  # 700 + 464 = 1164.0
+    assert raw_c + 30.0 < pub_b  # raw+old base would have frozen the counter
+    assert rollover["ch"]["base"] == 40.0
+    pub_c = data_c.energy_consumed_ch_lifetime_kwh
+    assert pub_c == round(40.0 + raw_c, 4) == 1204.0
+    assert pub_c > pub_b
+
+    # poll D: same rollover, today accumulates 25 kWh -> fast path, +21 kWh
+    p3_d = p3_c[1:] + [25.0]
+    data_d = RemoconData()
+    with caplog.at_level(logging.WARNING):
+        RemoconClient._apply_consumption(
+            data_d, _rollover_report(p4, p3_d), (pub_c, None, None), rollover
+        )
+    raw_d = round(sum(p4[:-1]) + sum(p3_d), 4)  # 700 + 479 = 1179.0
+    pub_d = data_d.energy_consumed_ch_lifetime_kwh
+    assert pub_d == round(40.0 + raw_d, 4) == 1219.0
+    assert pub_d > pub_c
+    assert "gateway reset?" not in caplog.text
+
+
+def test_lifetime_p3_rollover_after_restart_with_seeded_client():
+    """A client seeded from the persisted store (p3+p4+base) detects a daily
+    p3 rollover after an HA restart and continues increasing."""
+    p4 = [500.0, 200.0, 300.0]
+    p3_a = [30.0] + [10.0] * 47
+    persisted = {
+        "ch": {"max": 1200.0, "p3": list(p3_a), "p4": list(p4), "base": 0.0},
+        "dhw": {"max": 0.0, "p3": [], "p4": [], "base": 0.0},
+        "total": {"max": 1200.0, "base": 0.0},
+    }
+    client = RemoconClient(
+        email="e@example.com", password="pw", gateway_id="GW123", zone="1",
+        persisted_lifetime=persisted,
+    )
+    assert client.lifetime_rollover["ch"]["p3"] == p3_a
+    assert client.lifetime_rollover["ch"]["p4"] == p4
+
+    p3_b = p3_a[1:] + [2.0]  # oldest day (30 kWh) drops, partial 2 kWh
+    data = RemoconData()
+    RemoconClient._apply_consumption(
+        data, _rollover_report(p4, p3_b),
+        client.last_lifetime_energy, client.lifetime_rollover,
+    )
+    assert client.lifetime_rollover["ch"]["base"] == 30.0
+    assert data.energy_consumed_ch_lifetime_kwh == 1202.0
+    assert data.energy_consumed_ch_lifetime_kwh > 1200.0
+
+
+def test_lifetime_p3_revision_without_prefix_match_still_freezes(caplog):
+    """When NEITHER p3 nor p4 prefix-matches (true reset/revised history),
+    the counter still freezes at the last known value with a warning."""
+    p4 = [500.0, 200.0, 300.0]
+    p3_a = [30.0] + [10.0] * 47
+    rollover = {"ch": {"p3": list(p3_a), "p4": list(p4), "base": 0.0}}
+    data_a = RemoconData()
+    RemoconClient._apply_consumption(
+        data_a, _rollover_report(p4, p3_a), (None, None, None), rollover
+    )
+    prev = data_a.energy_consumed_ch_lifetime_kwh  # 1200.0
+
+    # oldest day revised in place (30 -> 29), not dropped: no prefix match
+    p3_b = [29.0] + [10.0] * 46 + [2.0]
+    raw_b = round(sum(p4[:-1]) + sum(p3_b), 4)  # 700 + 499 = 1199.0 < 1200.0
+    assert raw_b < prev
+    data_b = RemoconData()
+    with caplog.at_level(logging.WARNING):
+        RemoconClient._apply_consumption(
+            data_b, _rollover_report(p4, p3_b), (prev, None, None), rollover
+        )
+    assert data_b.energy_consumed_ch_lifetime_kwh == prev
+    assert "keeping the last known value" in caplog.text
+    assert rollover["ch"]["base"] == 0.0  # no rollover offset applied
+
+
+def test_persist_lifetime_also_persists_p3_day_list():
+    """The coordinator persist path must write the p3 day-list copy next to
+    p4 and base, so a restart can detect daily p3 rollovers."""
+    p3 = [30.0] + [10.0] * 47
+    client = make_client()
+    client._last_lifetime_energy = (1200.0, 0.0, 1200.0)
+    client._lifetime_rollover = {
+        "ch": {"p3": list(p3), "p4": [500.0, 200.0, 300.0], "base": 30.0},
+        "dhw": {"p3": [], "p4": [], "base": 0.0},
+    }
+    store = _FakeStore()
+    coord = _bare_coordinator(client, store)
+    asyncio.run(coord.async_persist_lifetime())
+
+    assert store.saved["ch"]["p3"] == p3
+    assert store.saved["ch"]["p4"] == [500.0, 200.0, 300.0]
+    assert store.saved["ch"]["base"] == 30.0
+    assert "p3" not in store.saved["dhw"]  # empty lists are not written
+
+
 def test_persist_lifetime_passes_callable_to_store():
     """Regression: HA's Store.async_delay_save(data_func, delay) stores the
     callable and calls it at write time. Passing the merged dict raised
