@@ -332,7 +332,11 @@ class RemoconClient:
         self._flat_api = False
         self._last_logged_variant: _PlantHomeVariant | Literal["flat"] | None = None
         self._last_time_progs: dict[int, Any] = {}
-        self._last_metering_fetch: float = 0.0
+        # Negative so the very first poll always fetches metering: right after a
+        # host/HAOS reboot time.monotonic() can still be below
+        # METERING_POLL_INTERVAL, and skipping the fetch on the first refresh
+        # would leave the energy sensors without data at entity setup.
+        self._last_metering_fetch: float = -METERING_POLL_INTERVAL
         # Last successfully fetched EM20 kWh (ch, dhw, total); carried over
         # between the rate-limited metering polls so the sensors don't flap to
         # "unknown" every poll.

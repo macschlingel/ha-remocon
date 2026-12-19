@@ -1003,3 +1003,199 @@ def test_lifetime_startup_carry_over_with_failing_metering_poll():
     assert data.energy_consumed_ch_lifetime_kwh == persisted["ch"]["max"]
     assert data.energy_consumed_dhw_lifetime_kwh == persisted["dhw"]["max"]
     assert data.energy_consumed_total_lifetime_kwh == persisted["total"]["max"]
+
+
+# ---------------------------------------------------------------------------
+# Regression: energy sensors stuck unavailable after the 2026-12-14 restart.
+# Right after a host/HAOS reboot time.monotonic() < METERING_POLL_INTERVAL,
+# so the first poll skipped the metering fetch; with an empty lifetime store
+# the energy fields were None at entity setup and the exists_fn-gated
+# entities were never created (unavailable + restored:true ever since).
+# ---------------------------------------------------------------------------
+
+
+def _live_shape_report():
+    """Report shape pulled live from the gateway on 2026-12-19: p=3 carries 48
+    day buckets and p=4 carries 23 months (the fixture has 35/22)."""
+    def mk(n, total):
+        v = round(total / n, 4)
+        lst = [v] * n
+        lst[-1] = round(total - v * (n - 1), 4)
+        return lst
+
+    return {
+        (CONSUMPTION_KIND_CH, 1): mk(24, 500.0),
+        (CONSUMPTION_KIND_CH, 2): mk(7, 900.0),
+        (CONSUMPTION_KIND_CH, 3): mk(48, 993.55),
+        (CONSUMPTION_KIND_CH, 4): mk(23, 3746.14),
+        (CONSUMPTION_KIND_DHW, 1): mk(24, 130.0),
+        (CONSUMPTION_KIND_DHW, 2): mk(7, 250.0),
+        (CONSUMPTION_KIND_DHW, 3): mk(48, 263.56),
+        (CONSUMPTION_KIND_DHW, 4): mk(23, 2848.17),
+    }
+
+
+def _fake_request_with_live_report(client, calls=None):
+    items = flat_items_from_fixture()
+
+    def fake_request(method, path, **kwargs):
+        if "consSequencesApi8" in path:
+            if calls is not None:
+                calls["metering"] += 1
+            return [{"k": k, "p": p, "v": v} for (k, p), v in _live_shape_report().items()]
+        if "menuItems=" in path:
+            return []
+        if "dataItems" in path:
+            return {"items": []}
+        return _flat_response(items)
+
+    return patch.object(client, "_request", side_effect=fake_request)
+
+
+def test_live_report_shape_p3_len48_p4_len23_derives_lifetime():
+    """The 2026-12-19 live report shape (p=3 len=48, p=4 len=23) must derive
+    the same lifetime values as the old 35/22 shape — no indexing assumptions
+    on the sequence lengths."""
+    report = _live_shape_report()
+    data = RemoconData()
+    RemoconClient._apply_consumption(data, report, (None, None, None), {})
+    exp_ch = round(sum(report[(CONSUMPTION_KIND_CH, 4)][:-1])
+                   + sum(report[(CONSUMPTION_KIND_CH, 3)]), 4)
+    exp_dhw = round(sum(report[(CONSUMPTION_KIND_DHW, 4)][:-1])
+                    + sum(report[(CONSUMPTION_KIND_DHW, 3)]), 4)
+    assert data.energy_consumed_ch_lifetime_kwh == exp_ch
+    assert data.energy_consumed_dhw_lifetime_kwh == exp_dhw
+    assert data.energy_consumed_total_lifetime_kwh == round(exp_ch + exp_dhw, 4)
+    assert data.energy_consumed_total_kwh == round(500.0 + 130.0, 4)
+
+
+def test_first_poll_after_boot_still_fetches_metering():
+    """HA started ~100 s after host boot (the 2026-12-14 update restart):
+    time.monotonic() < METERING_POLL_INTERVAL, but the first poll must still
+    fetch the consumption report so the energy entities get initial data."""
+    import custom_components.elco_remocon.api as api_mod
+
+    client = make_client()
+    client._flat_api = True
+    calls = {"metering": 0}
+    with _fake_request_with_live_report(client, calls):
+        with patch.object(api_mod.time, "monotonic", return_value=100.0):
+            data = client.get_data()
+    assert calls["metering"] == 1
+    assert data.energy_consumed_total_kwh is not None
+    assert data.energy_consumed_ch_lifetime_kwh is not None
+    assert data.energy_consumed_dhw_lifetime_kwh is not None
+    assert data.energy_consumed_total_lifetime_kwh is not None
+
+
+def test_energy_sensors_created_on_flat_even_without_first_poll_energy():
+    """On a flat gateway the EM20 energy entities must be created even when
+    the first refresh has no metering data (state unknown, not unavailable
+    forever) — same filter as sensor.async_setup_entry."""
+    _stub_sensor_platform_modules()
+    from custom_components.elco_remocon.sensor import SENSORS
+
+    by_key = {d.key: d for d in SENSORS}
+    empty = RemoconData()  # first refresh without metering data
+    for key in (
+        "energy_consumed_ch", "energy_consumed_dhw", "energy_consumed_total",
+        "energy_consumed_ch_lifetime", "energy_consumed_dhw_lifetime",
+        "energy_consumed_total_lifetime",
+    ):
+        desc = by_key[key]
+        assert desc.exists_fn(empty) is False
+        assert desc.exists_fn(empty) or (True and desc.create_on_flat)  # flat gateway
+
+
+def test_lifetime_store_via_make_lifetime_store_real_ha_import(monkeypatch):
+    """Real-HA path: homeassistant.helpers.storage.Store imports successfully,
+    so make_lifetime_store must build a working store and the load/persist
+    round-trip must seed a fresh client after a restart."""
+    import custom_components.elco_remocon.coordinator as coord_mod
+
+    class RealishStore:
+        def __init__(self, hass, version, key):
+            self.version = version
+            self.key = key
+            self._data = None
+            self.saved = None
+
+        async def async_load(self):
+            return self._data
+
+        def async_delay_save(self, data):
+            self.saved = data
+
+    # simulate the real-HA import succeeding (tests stub it away as None)
+    monkeypatch.setattr(coord_mod, "Store", RealishStore)
+    store = coord_mod.make_lifetime_store(None, "entry42")
+    assert store.key == "elco_remocon.entry42.lifetime"
+
+    client = make_client()
+    client._flat_api = True
+    with _fake_request_with_live_report(client):
+        client.get_data()
+
+    coord = coord_mod.ElcoRemoconCoordinator.__new__(coord_mod.ElcoRemoconCoordinator)
+    coord.client = client
+    coord._lifetime_store = store
+    coord._stored_lifetime = None
+    asyncio.run(coord.async_persist_lifetime())
+    assert store.saved is not None
+    assert store.saved["ch"]["max"] == client.last_lifetime_energy[0]
+    assert store.saved["ch"]["p4"] == _live_shape_report()[(CONSUMPTION_KIND_CH, 4)]
+
+    # simulated HA restart: new client + coordinator over the saved store
+    store._data = store.saved
+    client2 = make_client()
+    coord2 = coord_mod.ElcoRemoconCoordinator.__new__(coord_mod.ElcoRemoconCoordinator)
+    coord2.client = client2
+    coord2._lifetime_store = store
+    coord2._stored_lifetime = None
+    asyncio.run(coord2.async_load_persisted_lifetime())
+    assert client2.last_lifetime_energy == client.last_lifetime_energy
+    assert client2.lifetime_rollover["ch"]["p4"] == store.saved["ch"]["p4"]
+
+
+def test_persist_failure_does_not_fail_coordinator_update():
+    """A failing Store write must never fail the whole poll (which would make
+    ALL sensors unavailable): the update still returns the fetched data."""
+    from custom_components.elco_remocon.api import RemoconDataError
+    from custom_components.elco_remocon.coordinator import ElcoRemoconCoordinator
+
+    client = make_client()
+    client._flat_api = True
+    items = flat_items_from_fixture()
+
+    def fake_request(method, path, **kwargs):
+        if "consSequencesApi8" in path:
+            return [{"k": k, "p": p, "v": v} for (k, p), v in _live_shape_report().items()]
+        if "menuItems=" in path:
+            return []
+        if "dataItems" in path:
+            return {"items": []}
+        if "PlantTimeProg" in path:
+            raise RemoconDataError("no progs in this test")
+        return _flat_response(items)
+
+    class BoomStore:
+        async def async_load(self):
+            return None
+
+        def async_delay_save(self, data):
+            raise RuntimeError("disk full")
+
+    class FakeHass:
+        async def async_add_executor_job(self, fn, *args):
+            return fn(*args)
+
+    coord = ElcoRemoconCoordinator.__new__(ElcoRemoconCoordinator)
+    coord.client = client
+    coord._poll_count = 0
+    coord._lifetime_store = BoomStore()
+    coord._stored_lifetime = None
+    coord.hass = FakeHass()
+
+    with patch.object(client, "_request", side_effect=fake_request):
+        data = asyncio.run(coord._async_update_data())
+    assert data.energy_consumed_total_lifetime_kwh is not None

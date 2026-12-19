@@ -121,7 +121,10 @@ class ElcoRemoconCoordinator(DataUpdateCoordinator[RemoconData]):
         """Fetch data from the Remocon-Net cloud API."""
         try:
             data = await self.hass.async_add_executor_job(self.client.get_data)
-            await self.async_persist_lifetime()
+            try:
+                await self.async_persist_lifetime()
+            except Exception as err:  # noqa: BLE001 - storage must never fail the poll
+                _LOGGER.warning("Could not persist EM20 lifetime state: %s", err)
             if self.client.is_flat_api:
                 self._poll_count += 1
                 if self._poll_count % self.SCHEDULE_POLL_EVERY == 1:
