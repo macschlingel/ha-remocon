@@ -993,6 +993,69 @@ class RemoconClient:
                 return m
         return 0
 
+    @staticmethod
+    def _p3_transition(old: list[float], new: list[float]) -> tuple[int, bool]:
+        """Return dropped p3 days and whether the two histories align.
+
+        A shift needs the complete old suffix and at least three stable
+        overlapping buckets. The old final bucket may be finalized upward at
+        the boundary; all earlier aligned values must still match exactly.
+        """
+        if not old or not new:
+            return 0, False
+        if old == new:
+            return 0, True
+        if len(new) > len(old) and new[: len(old)] == old:
+            return 0, True
+        if (
+            len(new) > len(old)
+            and len(old) >= 4
+            and new[: len(old) - 1] == old[:-1]
+            and new[len(old) - 1] >= old[-1]
+        ):
+            return 0, True
+        if (
+            len(new) == len(old)
+            and len(old) > 1
+            and old[:-1] == new[:-1]
+            and new[-1] >= old[-1]
+        ):
+            return 0, True
+        for dropped in range(1, len(old)):
+            overlap = len(old) - dropped
+            # Require the complete old suffix plus at least one new bucket.
+            # This keeps tail truncation from looking like a daily rollover.
+            if overlap < 3 or len(new) <= overlap:
+                continue
+            old_overlap = old[dropped:]
+            new_overlap = new[:overlap]
+            if new_overlap == old_overlap:
+                return dropped, True
+            # Only yesterday's aligned bucket may be finalized upward.
+            if (
+                overlap >= 4
+                and new_overlap[:-1] == old_overlap[:-1]
+                and new_overlap[-1] >= old_overlap[-1]
+            ):
+                return dropped, True
+        return 0, False
+
+    @classmethod
+    def _p4_advance(cls, old: list[float], new: list[float]) -> tuple[int, float]:
+        """Return dropped p4 months and value newly included in p4[:-1]."""
+        if not old or not new:
+            return 0, 0.0
+        dropped = cls._dropped_prefix(old, new)
+        if not dropped and new[: len(old)] != old:
+            return 0, 0.0
+        retained = len(old) - dropped
+        # A pure trim still represents a confirmed old-month drop, but does not
+        # promote the previous newest bucket into p4[:-1] yet.
+        if len(new) <= retained:
+            return dropped, 0.0
+        newly_included = round(sum(new[retained - 1 : -1]), 4)
+        return dropped, newly_included
+
     @classmethod
     def _resolve_lifetime(
         cls,
@@ -1006,9 +1069,11 @@ class RemoconClient:
         """Resolve one lifetime counter against the persisted max + rollover state.
 
         The rollover base offset is applied to the raw value on every poll.
-        Before publishing, confirmed p3/p4 prefix drops are added to the base,
-        including when the raw total has risen. Publish the adjusted total when
-        it is at least the previous max; otherwise clamp to the max and warn,
+        Before publishing, confirmed p3/p4 prefix drops are added to the base.
+        When p4 advances and p3 is continuous, the prior newest p4 month is
+        removed from the offset because p3 already represents that month. Publish
+        the adjusted total when it is at least the previous max; otherwise clamp
+        to the max and warn,
         preserving Home Assistant's TOTAL_INCREASING contract. With no previous
         max, do not infer rollover from persisted history.
         """
@@ -1018,24 +1083,29 @@ class RemoconClient:
         adjusted = round(value + base, 4)
         stored_p3 = state.get("p3") or []
         stored_p4 = state.get("p4") or []
-        dropped_days = (
-            cls._dropped_prefix(stored_p3, new_p3)
-            if previous is not None and stored_p3 and new_p3 else 0
+        dropped_days, p3_continues = (
+            cls._p3_transition(stored_p3, new_p3)
+            if previous is not None else (0, False)
         )
-        dropped_months = (
-            cls._dropped_prefix(stored_p4, new_p4)
-            if previous is not None and stored_p4 and new_p4 else 0
+        dropped_months, newly_included_months = (
+            cls._p4_advance(stored_p4, new_p4)
+            if previous is not None else (0, 0.0)
         )
-        if dropped_days or dropped_months:
-            absorbed = round(
-                sum(stored_p3[:dropped_days]) + sum(stored_p4[:dropped_months]), 4
-            )
-            base = round(base + absorbed, 4)
+        dropped_energy = (
+            sum(stored_p3[:dropped_days]) + sum(stored_p4[:dropped_months])
+        )
+        # p4 excludes its newest bucket from the lifetime sum. Once p4 advances,
+        # newly completed months enter p4[:-1] even though p3 may already cover
+        # them. Offset them only when p3 provides verified continuity.
+        duplicated_months = newly_included_months if p3_continues else 0.0
+        offset_change = round(dropped_energy - duplicated_months, 4)
+        if offset_change:
+            base = round(base + offset_change, 4)
             state["base"] = base
             _LOGGER.info(
-                "EM20 lifetime %s: day/month-list rollover, %d day(s) + %d month(s) "
-                "dropped (%.4f kWh) added to the base offset",
-                label, dropped_days, dropped_months, absorbed,
+                "EM20 lifetime %s: p3/p4 rollover offset changed by %.4f kWh "
+                "(dropped %d day(s), %d month(s); p4 duplicate %.4f)",
+                label, offset_change, dropped_days, dropped_months, duplicated_months,
             )
             adjusted = round(base + value, 4)
         if previous is None or adjusted >= previous:

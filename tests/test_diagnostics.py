@@ -1267,6 +1267,70 @@ def test_lifetime_rollover_base_applies_on_later_polls_and_after_restart(caplog)
     assert "gateway reset?" not in caplog.text
 
 
+def test_lifetime_p3_p4_calendar_boundary_does_not_double_count():
+    """The newly completed p4 month is already represented by p3."""
+    old_p3 = [3.0] * 17 + [4.0] * 31
+    next_p3 = old_p3[1:] + [1.0]
+    old_p4 = [100.0] * 22 + [90.0]
+    appended_p4 = old_p4 + [124.0]
+
+    def run(polls):
+        state = {"ch": {"p3": list(old_p3), "p4": list(old_p4), "base": 39.0}}
+        previous = 2414.0
+        deltas = []
+        for p3, p4 in polls:
+            data = RemoconData()
+            RemoconClient._apply_consumption(
+                data, _rollover_report(p4, p3), (previous, None, None), state
+            )
+            current = data.energy_consumed_ch_lifetime_kwh
+            deltas.append(round(current - previous, 4))
+            previous = current
+        return deltas, state, previous
+
+    for p4 in (appended_p4, old_p4[1:] + [124.0]):
+        deltas, state, published = run([(next_p3, p4)])
+        assert deltas == [1.0]
+        assert published == 2415.0
+
+    finalized_p3 = old_p3[1:-1] + [4.5, 1.0]
+    deltas, _, _ = run([(finalized_p3, appended_p4)])
+    assert deltas == [1.5]
+
+    # p3 can move before p4 or p4 can move first; the delayed second report
+    # must neither lose the day offset nor count the completed month twice.
+    deltas, _, _ = run([(next_p3, old_p4), (next_p3, appended_p4)])
+    assert deltas == [1.0, 0.0]
+    deltas, _, _ = run([(old_p3, appended_p4), (next_p3, appended_p4)])
+    assert deltas == [0.0, 1.0]
+
+    # A shorter calendar-shaped p3 list still aligns when it contains the full
+    # old suffix followed by the new month's first day.
+    calendar_p3 = old_p3[17:] + [1.0]
+    deltas, _, _ = run([(calendar_p3, appended_p4)])
+    assert deltas == [1.0]
+
+    # Follow-up polling and a restart keep the signed base and monotonic total.
+    _, state, published = run([(next_p3, appended_p4)])
+    next_day = next_p3[:-1] + [2.5]
+    client = make_client()
+    client._last_lifetime_energy = (published, None, None)
+    client._lifetime_rollover = state
+    store = _FakeStore()
+    coordinator = _bare_coordinator(client, store)
+    asyncio.run(coordinator.async_persist_lifetime())
+    assert store.saved["ch"]["base"] == state["ch"]["base"]
+    restarted = make_client()
+    restarted.set_persisted_lifetime(store.saved)
+    data = RemoconData()
+    RemoconClient._apply_consumption(
+        data, _rollover_report(appended_p4, next_day),
+        restarted.last_lifetime_energy, restarted.lifetime_rollover,
+    )
+    assert data.energy_consumed_ch_lifetime_kwh == 2416.5
+    assert restarted.lifetime_rollover["ch"]["base"] == state["ch"]["base"]
+
+
 def test_lifetime_daily_p3_rollover_adds_dropped_day_to_base():
     """p=3 is a rolling 48-day window: every new day the oldest day drops out
     and the current (partial) day is appended, so the raw reconstruction
@@ -1463,11 +1527,12 @@ def test_persist_lifetime_passes_callable_to_store():
     }
     store = StrictStore()
     coord = _bare_coordinator(client, store)
+    coord._stored_lifetime = {"dhw": {"max": 500.0, "base": 10.0}}
     asyncio.run(coord.async_persist_lifetime())
 
     assert store.saw_callable
     assert store.saved == {
         "ch": {"max": 1000.0, "p4": [100.0, 200.0], "base": 300.0},
-        "dhw": {"max": 500.0, "p4": [50.0]},
+        "dhw": {"max": 500.0, "p4": [50.0], "base": 0.0},
         "total": {"max": 1500.0, "base": 300.0},
     }

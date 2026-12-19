@@ -109,7 +109,7 @@ class ElcoRemoconCoordinator(DataUpdateCoordinator[RemoconData]):
                 merged[key]["p3"] = list(state["p3"])
             if state.get("p4"):
                 merged[key]["p4"] = list(state["p4"])
-            if state.get("base"):
+            if "base" in state:
                 merged[key]["base"] = state["base"]
         if merged.get("ch") and merged.get("dhw") and "total" in merged:
             merged["total"]["base"] = round(
