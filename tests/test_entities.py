@@ -533,13 +533,15 @@ def test_time_entities_absent_without_flat_api(platforms):
     assert state.times == []
 
 
-def test_time_entity_write_calls_set_time_prog_day_blocks_for_its_day(platforms):
+def test_time_entity_write_calls_fresh_day_endpoint_writer(platforms):
     from datetime import time as dt_time
     state = setup_entities(platforms, _schedule_data(), flat_api=True)
     written = []
     state.coordinator.client = types.SimpleNamespace(
         is_flat_api=True,
-        set_time_prog_day_blocks=lambda prog, day, blocks: written.append((prog, day, blocks)),
+        set_time_prog_day_block=lambda prog, day, part, minutes: written.append(
+            (prog, day, part, minutes)
+        ),
     )
 
     async def add_executor_job(fn, *args):
@@ -555,7 +557,7 @@ def test_time_entity_write_calls_set_time_prog_day_blocks_for_its_day(platforms)
     )
     end_entity.hass = state.hass
     asyncio.run(end_entity.async_set_value(dt_time(18, 30)))
-    assert written == [(7, 3, [("06:00", "18:30")])]
+    assert written == [(7, 3, "end", 1110)]
 
     # Sunday (day 0) start entity: write 05:15 -> only day 0 changes
     written.clear()
@@ -565,12 +567,11 @@ def test_time_entity_write_calls_set_time_prog_day_blocks_for_its_day(platforms)
     )
     start_entity.hass = state.hass
     asyncio.run(start_entity.async_set_value(dt_time(5, 15)))
-    assert written == [(7, 0, [("05:15", "17:00")])]
+    assert written == [(7, 0, "start", 315)]
 
 
-def test_time_entity_write_keeps_other_blocks_of_the_day(platforms):
-    """Finding 1b: editing block 1's start must send ALL of the day's blocks
-    (old code sent only block 1, silently deleting the other blocks)."""
+def test_time_entity_write_routes_the_selected_endpoint(platforms):
+    """Endpoint writes are delegated to the API's fresh-snapshot writer."""
     from datetime import time as dt_time
     two_block_day = [
         {"from": 0, "temp": 0},
@@ -603,7 +604,9 @@ def test_time_entity_write_keeps_other_blocks_of_the_day(platforms):
     written = []
     state.coordinator.client = types.SimpleNamespace(
         is_flat_api=True,
-        set_time_prog_day_blocks=lambda p, d, blocks: written.append((p, d, blocks)),
+        set_time_prog_day_block=lambda p, d, part, minutes: written.append(
+            (p, d, part, minutes)
+        ),
     )
 
     async def add_executor_job(fn, *args):
@@ -612,15 +615,15 @@ def test_time_entity_write_keeps_other_blocks_of_the_day(platforms):
     state.hass.async_add_executor_job = add_executor_job
     state.coordinator.async_request_refresh = lambda: asyncio.sleep(0)
 
-    # Monday (day 1) start entity: write 07:00 -> block 1 becomes 07:00-08:00,
-    # the evening block 17:00-22:00 must still be sent.
+    # The time entity sends only its endpoint; the API rereads the schedule
+    # under the shared lock and preserves the evening block.
     start_entity = next(
         t for t in state.times
         if "schedule_dhw_d1_start" in t._attr_unique_id
     )
     start_entity.hass = state.hass
     asyncio.run(start_entity.async_set_value(dt_time(7, 0)))
-    assert written == [(7, 1, [("07:00", "08:00"), ("17:00", "22:00")])]
+    assert written == [(7, 1, "start", 420)]
 
 
 def test_bsb_gateway_gets_water_heater_with_on_eco_off(platforms):

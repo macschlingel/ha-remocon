@@ -2,8 +2,10 @@
 
 All HTTP responses are simulated; these tests never contact Remocon-Net.
 """
+import copy
 import json
 import logging
+import threading
 from unittest.mock import Mock, patch
 
 import pytest
@@ -2209,6 +2211,138 @@ def test_set_time_prog_day_blocks_posts_all_blocks_for_target_day_only():
             {"from": 360, "temp": 1},
             {"from": 1020, "temp": 0},
         ]
+
+
+def test_concurrent_schedule_writes_from_two_clients_keep_both_days():
+    """The lock spans snapshot, write, and verification across client objects."""
+    first = _flat_client()
+    second = _flat_client()
+    first._gateway_id = second._gateway_id = "GW-SHARED"
+    second._zone = "2"  # separate HA entry for the same physical gateway
+    backend = {"data": copy.deepcopy(_single_block_prog_data())}
+    backend_lock = threading.Lock()
+    first_post = threading.Event()
+    release_first_post = threading.Event()
+    second_read = threading.Event()
+    errors = []
+
+    def bind(client):
+        def fake_get(prog_id):
+            if threading.current_thread().name == "schedule-writer-2":
+                second_read.set()
+            with backend_lock:
+                return copy.deepcopy(backend["data"])
+
+        def fake_request(method, path, **kwargs):
+            if "SetTimeProg" not in path:
+                raise AssertionError(f"Unexpected request: {path}")
+            if threading.current_thread().name == "schedule-writer-1":
+                first_post.set()
+                if not release_first_post.wait(timeout=3):
+                    raise AssertionError("Timed out waiting to release first schedule write")
+            posted = kwargs["json"]["timeProg"]
+            with backend_lock:
+                backend["data"] = {"timeProg": copy.deepcopy(posted)}
+            return {"ok": True}
+
+        client.get_time_prog = fake_get
+        client._request = fake_request
+
+    bind(first)
+    bind(second)
+
+    def write(client, day, start, end):
+        try:
+            client.set_time_prog_day_blocks(7, day, [(start, end)])
+        except Exception as err:  # surfaced in the main test thread below
+            errors.append(err)
+
+    writer1 = threading.Thread(
+        target=write, args=(first, 0, "06:00", "07:00"),
+        name="schedule-writer-1",
+    )
+    writer2 = threading.Thread(
+        target=write, args=(second, 1, "08:00", "09:00"),
+        name="schedule-writer-2",
+    )
+    writer1.start()
+    try:
+        assert first_post.wait(timeout=2)
+        writer2.start()
+        # The first transaction is paused before its POST is applied. The
+        # second client must not take a read snapshot while it is in flight.
+        assert not second_read.wait(timeout=0.1)
+    finally:
+        release_first_post.set()
+        writer1.join(timeout=3)
+        if writer2.ident is not None:
+            writer2.join(timeout=3)
+    assert not writer1.is_alive() and not writer2.is_alive()
+    assert errors == []
+
+    weekly = backend["data"]["timeProg"]["weeklyPlan"]
+    blocks = RemoconClient._time_prog_comfort_blocks(weekly, 0)
+    assert blocks == [(360, 420)]
+    blocks = RemoconClient._time_prog_comfort_blocks(weekly, 1)
+    assert blocks == [(480, 540)]
+    assert second_read.is_set()
+
+
+def test_time_prog_endpoint_writer_uses_fresh_plan_and_rejects_overlap():
+    client = _flat_client()
+    calls = []
+    state = {"written": False, "data": _single_block_prog_data()}
+    # The coordinator may have an older cached plan; this API path must read
+    # current gateway state before changing the requested endpoint.
+    fresh = copy.deepcopy(_single_block_prog_data())
+    fresh_weekly = fresh["timeProg"]["weeklyPlan"]
+    fresh_weekly["plans"][0]["days"][1]["slices"] = [
+        {"from": 0, "temp": 0},
+        {"from": 360, "temp": 1},
+        {"from": 480, "temp": 0},
+        {"from": 1020, "temp": 1},
+        {"from": 1320, "temp": 0},
+    ]
+
+    def fake_get(prog_id):
+        return copy.deepcopy(state["data"] if state["written"] else fresh)
+
+    def fake_request(method, path, **kwargs):
+        calls.append((path, kwargs.get("json")))
+        if "SetTimeProg" in path:
+            state["written"] = True
+            state["data"] = {"timeProg": copy.deepcopy(kwargs["json"]["timeProg"])}
+            return {"ok": True}
+        raise AssertionError(f"Unexpected request: {path}")
+
+    client.get_time_prog = fake_get
+    client._request = fake_request
+    client.set_time_prog_day_block(7, 1, "start", 420)
+    payload = next(body for path, body in calls if "SetTimeProg" in path)
+    assert _posted_day_slices(payload, 1) == [
+        {"from": 0, "temp": 0},
+        {"from": 420, "temp": 1},
+        {"from": 480, "temp": 0},
+        {"from": 1020, "temp": 1},
+        {"from": 1320, "temp": 0},
+    ]
+
+    # A successive endpoint edit starts from that updated gateway snapshot.
+    client.set_time_prog_day_block(7, 1, "end", 540)
+    payload = next(body for path, body in reversed(calls) if "SetTimeProg" in path)
+    assert _posted_day_slices(payload, 1) == [
+        {"from": 0, "temp": 0},
+        {"from": 420, "temp": 1},
+        {"from": 540, "temp": 0},
+        {"from": 1020, "temp": 1},
+        {"from": 1320, "temp": 0},
+    ]
+
+    calls.clear()
+    state["written"] = False
+    with pytest.raises(RemoconDataError, match="must not overlap"):
+        client.set_time_prog_day_block(7, 1, "end", 1080)
+    assert not any("SetTimeProg" in path for path, _ in calls)
 
 
 def test_set_time_prog_day_blocks_rejects_overlapping_or_unsorted_blocks():
