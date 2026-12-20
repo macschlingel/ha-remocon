@@ -6,9 +6,12 @@ import logging
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import wraps
 from math import isfinite
-from typing import Any, Literal, Optional
+from threading import Lock
+from typing import Any, Callable, Literal, Optional
 from urllib.parse import quote
+from weakref import WeakValueDictionary
 
 import requests
 
@@ -20,6 +23,27 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+_SCHEDULE_LOCKS_GUARD = Lock()
+_SCHEDULE_WRITE_LOCKS: WeakValueDictionary[tuple[str, int], Lock] = (
+    WeakValueDictionary()
+)
+
+
+def _serialize_schedule_write(method: Callable[..., Any]) -> Callable[..., Any]:
+    """Serialize complete weekly-program read/modify/write cycles per gateway."""
+    @wraps(method)
+    def wrapped(self, prog_id: int, *args, **kwargs):
+        key = (str(self._gateway_id).casefold(), int(prog_id))
+        with _SCHEDULE_LOCKS_GUARD:
+            lock = _SCHEDULE_WRITE_LOCKS.get(key)
+            if lock is None:
+                lock = Lock()
+                _SCHEDULE_WRITE_LOCKS[key] = lock
+        with lock:
+            return method(self, prog_id, *args, **kwargs)
+
+    return wrapped
 
 BASE_URL = "https://www.remocon-net.remotethermo.com"
 
@@ -1505,6 +1529,27 @@ class RemoconClient:
             slices.sort(key=lambda s: _int_or(_as_dict(s).get("from"), 0))
         return day_slices
 
+    @staticmethod
+    def _time_prog_comfort_blocks(weekly: dict[str, Any], day: int) -> list[tuple[int, int]]:
+        """Extract one day's comfort blocks from the merged schedule plan."""
+        allowed = weekly.get("allowedTemp") or [0, 1]
+        if 1 not in allowed:
+            return []
+        comfort_idx = allowed.index(1)
+        slices = RemoconClient._merged_day_slices(weekly).get(day, [])
+        blocks: list[tuple[int, int]] = []
+        open_start: int | None = None
+        for schedule_slice in slices:
+            start = _int_or(schedule_slice.get("from"), 0)
+            temp = _int_or(schedule_slice.get("temp"), 0)
+            if temp == comfort_idx and open_start is None:
+                open_start = start
+            elif temp != comfort_idx and open_start is not None:
+                blocks.append((open_start, start))
+                open_start = None
+        return blocks
+
+    @_serialize_schedule_write
     def set_time_prog_slice(
         self, prog_id: int, day: int, comfort_start: str, comfort_end: str
     ) -> None:
@@ -1561,6 +1606,43 @@ class RemoconClient:
         day_slices[day] = new_slices
         self._write_time_prog(prog_id, weekly, day_slices, day, new_slices)
 
+    @_serialize_schedule_write
+    def set_time_prog_day_block(
+        self, prog_id: int, day: int, part: str, minutes: int
+    ) -> None:
+        """Update the first block endpoint using a fresh plan under the write lock."""
+        if prog_id not in TIME_PROG_WRITABLE_IDS:
+            raise RemoconDataError(
+                f"Time program {prog_id} is not writable on this gateway"
+            )
+        if part not in {"start", "end"}:
+            raise ValueError("Schedule endpoint part must be 'start' or 'end'")
+        if not (0 <= day <= 6):
+            raise RemoconDataError(f"Invalid day {day}, expected 0 (Sunday) - 6")
+        current = self.get_time_prog(prog_id)
+        if current is None:
+            raise RemoconDataError(f"Time program {prog_id} is not available")
+        if not (0 <= minutes < 24 * 60):
+            raise ValueError(f"Invalid minute value {minutes}, expected 0-1439")
+        weekly = current["timeProg"]["weeklyPlan"]
+        blocks = self._time_prog_comfort_blocks(weekly, day) or [(0, 0)]
+        start, end = blocks[0]
+        if part == "start":
+            start = minutes
+        else:
+            end = minutes
+        if start >= end:
+            raise ValueError(
+                f"Comfort start ({self._minutes_to_str(start)}) must be before end "
+                f"({self._minutes_to_str(end)})"
+            )
+        blocks[0] = (start, end)
+        self._validate_time_prog_blocks(blocks)
+        self._write_time_prog_day_blocks(
+            prog_id, day, blocks, current
+        )
+
+    @_serialize_schedule_write
     def set_time_prog_day_blocks(
         self, prog_id: int, day: int, blocks: list[tuple[str, str]]
     ) -> None:
@@ -1573,6 +1655,16 @@ class RemoconClient:
         into the program's maxSwitches. Only the target day changes; every
         other day's merged slices are kept as-is.
         """
+        parsed = self._parse_time_prog_blocks(prog_id, day, blocks)
+        current = self.get_time_prog(prog_id)
+        if current is None:
+            raise RemoconDataError(f"Time program {prog_id} is not available")
+        self._write_time_prog_day_blocks(prog_id, day, parsed, current)
+
+    @staticmethod
+    def _parse_time_prog_blocks(
+        prog_id: int, day: int, blocks: list[tuple[str, str]]
+    ) -> list[tuple[int, int]]:
         if prog_id not in TIME_PROG_WRITABLE_IDS:
             raise RemoconDataError(
                 f"Time program {prog_id} is not writable on this gateway"
@@ -1583,22 +1675,31 @@ class RemoconClient:
             raise RemoconDataError("At least one time block is required")
         parsed: list[tuple[int, int]] = []
         for start, end in blocks:
-            start_m = self._str_to_minutes(start)
-            end_m = self._str_to_minutes(end)
+            start_m = RemoconClient._str_to_minutes(start)
+            end_m = RemoconClient._str_to_minutes(end)
             if start_m >= end_m:
                 raise RemoconDataError(
                     f"Block start ({start}) must be before end ({end})"
                 )
             parsed.append((start_m, end_m))
-        for (s1, e1), (s2, _) in zip(parsed, parsed[1:]):
-            if s2 < e1:
+        RemoconClient._validate_time_prog_blocks(parsed)
+        return parsed
+
+    @staticmethod
+    def _validate_time_prog_blocks(blocks: list[tuple[int, int]]) -> None:
+        for (start1, end1), (start2, _) in zip(blocks, blocks[1:]):
+            if start2 < end1:
                 raise RemoconDataError(
                     "Time blocks must be sorted and must not overlap"
                 )
 
-        current = self.get_time_prog(prog_id)
-        if current is None:
-            raise RemoconDataError(f"Time program {prog_id} is not available")
+    def _write_time_prog_day_blocks(
+        self,
+        prog_id: int,
+        day: int,
+        blocks: list[tuple[int, int]],
+        current: dict[str, Any],
+    ) -> None:
         weekly = current["timeProg"]["weeklyPlan"]
         allowed_temp = weekly.get("allowedTemp") or [0, 1]
         if 1 not in allowed_temp:
@@ -1610,17 +1711,16 @@ class RemoconClient:
             # Live gateways report maxSwitches: 0 even though they accept
             # writes; 0 must not be treated as "no switches allowed".
             max_switches = 6
-        if 2 * len(parsed) > max_switches:
+        if 2 * len(blocks) > max_switches:
             raise RemoconDataError(
-                f"{len(parsed)} blocks need {2 * len(parsed)} switches, "
+                f"{len(blocks)} blocks need {2 * len(blocks)} switches, "
                 f"program allows {max_switches}"
             )
 
         new_slices = [{"from": 0, "temp": reduced_idx}]
-        for start_m, end_m in parsed:
+        for start_m, end_m in blocks:
             new_slices.append({"from": start_m, "temp": comfort_idx})
             new_slices.append({"from": end_m, "temp": reduced_idx})
-
         day_slices = self._merged_day_slices(weekly)
         day_slices[day] = new_slices
         self._write_time_prog(prog_id, weekly, day_slices, day, new_slices)
@@ -1711,6 +1811,7 @@ class RemoconClient:
             f"Write to time program {prog_id} day {verify_day} could not be confirmed"
         )
 
+    @_serialize_schedule_write
     def set_time_prog_week(
         self, prog_id: int, blocks: list[tuple[str, str]]
     ) -> None:

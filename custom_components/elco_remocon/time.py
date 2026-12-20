@@ -29,7 +29,6 @@ from .api import (
     TIME_PROG_DHW_ID,
     TIME_PROG_HEATING_IDS,
     RemoconClient,
-    _int_or,
 )
 from .const import CONF_ZONE, DEFAULT_ZONE, DOMAIN
 from .coordinator import ElcoRemoconCoordinator
@@ -61,22 +60,7 @@ def _blocks_from_prog(prog_data: Any, day: int) -> list[tuple[int, int]]:
     gateway may split one day over several plans) via the same helper the
     write path uses."""
     weekly = (prog_data.get("timeProg") or {}).get("weeklyPlan") or {}
-    allowed = weekly.get("allowedTemp") or [0, 1]
-    if 1 not in allowed:
-        return []
-    comfort_idx = allowed.index(1)
-    slices = RemoconClient._merged_day_slices(weekly).get(day, [])
-    blocks: list[tuple[int, int]] = []
-    open_start: int | None = None
-    for s in slices:
-        from_m = _int_or(s.get("from"), 0)
-        temp = _int_or(s.get("temp"), 0)
-        if temp == comfort_idx and open_start is None:
-            open_start = from_m
-        elif temp != comfort_idx and open_start is not None:
-            blocks.append((open_start, from_m))
-            open_start = None
-    return blocks
+    return RemoconClient._time_prog_comfort_blocks(weekly, day)
 
 
 def _minutes_to_time(minutes: int) -> dt_time:
@@ -155,31 +139,13 @@ class ElcoScheduleTime(CoordinatorEntity[ElcoRemoconCoordinator], TimeEntity):
         return _minutes_to_time(start if self._part == "start" else end)
 
     async def async_set_value(self, value: dt_time) -> None:
-        """Write this day's block 1 start/end, keeping the day's other blocks."""
-        prog_data = _prog_data(self.coordinator.data, self._prog_id)
-        if prog_data is None:
-            raise ValueError("Time program is not available on this gateway")
-        blocks = _blocks_from_prog(prog_data, self._day) or [(0, 0)]
+        """Write this day's block 1 endpoint from a fresh gateway snapshot."""
         minutes = value.hour * 60 + value.minute
-        start, end = blocks[0]
-        if self._part == "start":
-            start = minutes
-        else:
-            end = minutes
-        if start >= end:
-            raise ValueError(
-                f"Comfort start ({RemoconClient._minutes_to_str(start)}) must be "
-                f"before end ({RemoconClient._minutes_to_str(end)})"
-            )
-        blocks[0] = (start, end)
-        hhmm_blocks = [
-            (RemoconClient._minutes_to_str(s), RemoconClient._minutes_to_str(e))
-            for s, e in blocks
-        ]
         await self.hass.async_add_executor_job(
-            self.coordinator.client.set_time_prog_day_blocks,
+            self.coordinator.client.set_time_prog_day_block,
             self._prog_id,
             self._day,
-            hhmm_blocks,
+            self._part,
+            minutes,
         )
         await self.coordinator.async_request_refresh()
